@@ -9,16 +9,22 @@ import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 
 data class PickedMediaEntry(
+    val selectedBy: NativeRequestSession,
     val id: String,
     val uri: Uri,
     val name: String,
@@ -26,11 +32,65 @@ data class PickedMediaEntry(
     val size: Long,
 )
 
+internal class WorkspaceExportFailure(val userMessage: String) : Exception(userMessage)
+
+private val attachmentIdPattern = Regex("[A-Za-z0-9_-]+")
+
+internal fun workspaceDownloadPath(id: String): String? =
+    if (id.matches(attachmentIdPattern)) "/api/workspace/files/$id/download" else null
+
+internal fun checkWorkspaceDownloadResponse(status: Int, disposition: String?) {
+    if (status == 200 && disposition?.substringBefore(';')?.trim().equals("attachment", ignoreCase = true)) return
+    throw WorkspaceExportFailure(when (status) {
+        401 -> "登录已过期，请重新登录后保存"
+        403 -> "没有此附件的下载权限"
+        404, 410 -> "附件已失效或不存在"
+        409 -> "下载额度不足，请稍后再试"
+        426 -> "请先更新 Android 安装包"
+        429 -> "请求过于频繁，请稍后重试"
+        else -> "无法下载完整附件，请稍后重试"
+    })
+}
+
+internal fun copyWorkspaceDownload(
+    input: InputStream,
+    output: OutputStream,
+    expectedSize: Long,
+    isCurrent: () -> Boolean,
+) {
+    val buffer = ByteArray(64 * 1024)
+    var written = 0L
+    fun checkIdentity() {
+        if (!isCurrent()) throw WorkspaceExportFailure("登录状态已改变，请重新打开附件")
+    }
+    checkIdentity()
+    while (true) {
+        val count = input.read(buffer)
+        checkIdentity()
+        if (count < 0) break
+        written += count
+        if (expectedSize >= 0 && written > expectedSize) throw WorkspaceExportFailure("附件大小不符，请重新保存")
+        output.write(buffer, 0, count)
+    }
+    if (expectedSize >= 0 && written != expectedSize) throw WorkspaceExportFailure("附件未下载完整，请重试")
+}
+
+internal fun mobileRefreshRequest(origin: String, body: RequestBody): Request = Request.Builder()
+    .url("$origin/api/auth/mobile/refresh")
+    // The server may have consumed the refresh token before the response was lost.
+    .post(object : RequestBody() {
+        override fun isOneShot() = true
+        override fun contentType() = body.contentType()
+        override fun contentLength() = body.contentLength()
+        override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+    })
+    .header("Accept", "application/json")
+    .build()
+
 class NetworkGateway(
     private val appContext: Context,
     val tokenVault: TokenVault,
 ) {
-    private val refreshLock = Any()
     private val secureRandom = SecureRandom()
     val mediaDiskCache = MediaDiskCache(appContext)
 
@@ -48,67 +108,51 @@ class NetworkGateway(
         .followRedirects(true)
         .build()
 
-    fun getValidAccessToken(forceRefresh: Boolean = false): String? {
-        if (!forceRefresh) {
-            val current = tokenVault.getAccessToken()
-            val expMs = tokenVault.getAccessTokenExpiresAtMs()
-            if (!current.isNullOrBlank() && System.currentTimeMillis() + 30_000L < expMs) {
-                return current
-            }
-        }
+    // Credential-bearing requests may neither be replayed via redirects nor
+    // served from the shared public HTTP cache.
+    private val sessionClient = httpClient.newBuilder()
+        .cache(null)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+    private val tokenRefresh = SessionTokenRefresh(tokenVault, ::refreshSession)
 
-        synchronized(refreshLock) {
-            if (!forceRefresh) {
-                val rechecked = tokenVault.getAccessToken()
-                val recheckedExp = tokenVault.getAccessTokenExpiresAtMs()
-                if (!rechecked.isNullOrBlank() && System.currentTimeMillis() + 30_000L < recheckedExp) {
-                    return rechecked
-                }
-            }
+    fun getValidAccessToken(
+        forceRefresh: Boolean = false,
+        session: NativeRequestSession = tokenVault.captureSession(),
+        rejectedToken: String? = null,
+    ): String? = tokenRefresh.access(session, forceRefresh, rejectedToken)
 
-            val refreshToken = tokenVault.getRefreshToken() ?: return null
-            val payload = JSONObject().put("refreshToken", refreshToken).toString()
-            val req = Request.Builder()
-                .url("${tokenVault.getApiOrigin()}/api/auth/mobile/refresh")
-                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .header("Accept", "application/json")
-                .build()
+    private fun requireCurrent(session: NativeRequestSession) {
+        check(tokenVault.isCurrentSession(session)) { "登录状态已改变，请重新操作" }
+    }
 
-            return try {
-                httpClient.newCall(req).execute().use { res ->
-                    if (res.code == 401 || res.code == 403) {
-                        tokenVault.clearTokens()
-                        return null
-                    }
-                    if (!res.isSuccessful) {
-                        return tokenVault.getAccessToken()
-                    }
-                    val body = res.body?.string().orEmpty()
-                    val json = JSONObject(body)
-                    val newAccess = json.optString("accessToken")
-                    val newRefresh = json.optString("refreshToken")
-                    if (newAccess.isBlank() || newRefresh.isBlank()) {
-                        return null
-                    }
-                    tokenVault.saveTokens(
-                        accessToken = newAccess,
-                        refreshToken = newRefresh,
-                        accessExpiresIso = json.optString("accessTokenExpiresAt", ""),
-                        refreshExpiresIso = json.optString("refreshTokenExpiresAt", ""),
-                    )
-                    newAccess
-                }
-            } catch (_: Throwable) {
-                tokenVault.getAccessToken()
-            }
+    private fun refreshSession(origin: String, refreshToken: String): RefreshOutcome {
+        val payload = JSONObject().put("refreshToken", refreshToken).toString()
+        val req = mobileRefreshRequest(origin, payload.toRequestBody(JSON_MEDIA_TYPE))
+        sessionClient.newCall(req).execute().use { res ->
+            if (res.code == 401 || res.code == 403) return RefreshOutcome.Rejected
+            if (!res.isSuccessful) return RefreshOutcome.Unavailable
+            val json = JSONObject(res.body?.string().orEmpty())
+            val access = json.optString("accessToken")
+            val refresh = json.optString("refreshToken")
+            if (access.isBlank() || refresh.isBlank()) return RefreshOutcome.Invalid
+            return RefreshOutcome.Success(
+                access, refresh,
+                json.optString("accessTokenExpiresAt", ""),
+                json.optString("refreshTokenExpiresAt", ""),
+            )
         }
     }
 
-    fun startGitHubOAuth(inviteCode: String): String {
+    fun startGitHubOAuth(inviteCode: String, session: NativeRequestSession): String {
         val verifier = randomUrlSafeVerifier(64)
         val challenge = sha256Base64Url(verifier)
         val state = randomHex(16)
-        tokenVault.savePkceChallenge(verifier, state)
+        synchronized(tokenVault) {
+            requireCurrent(session)
+            tokenVault.savePkceChallenge(verifier, state)
+        }
 
         val bodyJson = JSONObject().apply {
             put("codeChallenge", challenge)
@@ -120,13 +164,14 @@ class NetworkGateway(
         }
 
         val req = Request.Builder()
-            .url("${tokenVault.getApiOrigin()}/api/auth/mobile/github/start")
+            .url("${session.origin}/api/auth/mobile/github/start")
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .header("Accept", "application/json")
             .build()
 
-        httpClient.newCall(req).execute().use { res ->
+        sessionClient.newCall(req).execute().use { res ->
             val raw = res.body?.string().orEmpty()
+            requireCurrent(session)
             if (!res.isSuccessful) {
                 throw IllegalStateException(extractApiErrorMessage(raw, "发起 GitHub 登录失败 (${res.code})"))
             }
@@ -139,7 +184,7 @@ class NetworkGateway(
         }
     }
 
-    fun completeGitHubOAuth(callbackUri: Uri) {
+    fun completeGitHubOAuth(callbackUri: Uri, session: NativeRequestSession) {
         val oauthError = callbackUri.getQueryParameter("error")
         if (!oauthError.isNullOrBlank()) {
             val desc = callbackUri.getQueryParameter("error_description") ?: oauthError
@@ -151,7 +196,10 @@ class NetworkGateway(
         val state = callbackUri.getQueryParameter("state")
             ?: throw IllegalStateException("缺少安全校验参数 state")
 
-        val verifier = tokenVault.consumePkceVerifier(state)
+        val verifier = synchronized(tokenVault) {
+            requireCurrent(session)
+            tokenVault.consumePkceVerifier(state)
+        }
             ?: throw IllegalStateException("登录状态校验已过期，请重试")
 
         val bodyJson = JSONObject().apply {
@@ -161,12 +209,12 @@ class NetworkGateway(
         }
 
         val req = Request.Builder()
-            .url("${tokenVault.getApiOrigin()}/api/auth/mobile/github/exchange")
+            .url("${session.origin}/api/auth/mobile/github/exchange")
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .header("Accept", "application/json")
             .build()
 
-        httpClient.newCall(req).execute().use { res ->
+        sessionClient.newCall(req).execute().use { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
                 throw IllegalStateException(extractApiErrorMessage(raw, "换取登录凭证失败 (${res.code})"))
@@ -177,16 +225,12 @@ class NetworkGateway(
             if (accessToken.isBlank() || refreshToken.isBlank()) {
                 throw IllegalStateException("凭证响应缺少有效令牌")
             }
-            tokenVault.saveTokens(
-                accessToken = accessToken,
-                refreshToken = refreshToken,
-                accessExpiresIso = json.optString("accessTokenExpiresAt", ""),
-                refreshExpiresIso = json.optString("refreshTokenExpiresAt", ""),
-            )
+            saveLogin(session, json, accessToken, refreshToken)
         }
     }
 
-    fun loginWithEmailCode(email: String, challengeId: String, code: String): JSONObject {
+    fun loginWithEmailCode(email: String, challengeId: String, code: String, session: NativeRequestSession): JSONObject {
+        requireCurrent(session)
         val bodyJson = JSONObject().apply {
             put("email", email.trim())
             put("challengeId", challengeId.trim())
@@ -195,12 +239,12 @@ class NetworkGateway(
         }
 
         val req = Request.Builder()
-            .url("${tokenVault.getApiOrigin()}/api/v1/auth/email/verify")
+            .url("${session.origin}/api/v1/auth/email/verify")
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .header("Accept", "application/json")
             .build()
 
-        httpClient.newCall(req).execute().use { res ->
+        sessionClient.newCall(req).execute().use { res ->
             val raw = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
                 throw IllegalStateException(extractApiErrorMessage(raw, "验证码登录失败 (${res.code})"))
@@ -211,26 +255,42 @@ class NetworkGateway(
             if (accessToken.isBlank() || refreshToken.isBlank()) {
                 throw IllegalStateException("凭证响应缺少有效令牌")
             }
-            tokenVault.saveTokens(
+            saveLogin(session, json, accessToken, refreshToken)
+            return JSONObject().put("ok", true)
+        }
+    }
+
+    private fun saveLogin(session: NativeRequestSession, json: JSONObject, accessToken: String, refreshToken: String) {
+        synchronized(tokenVault) {
+            requireCurrent(session)
+            val saved = tokenVault.saveTokens(
                 accessToken = accessToken,
                 refreshToken = refreshToken,
                 accessExpiresIso = json.optString("accessTokenExpiresAt", ""),
                 refreshExpiresIso = json.optString("refreshTokenExpiresAt", ""),
             )
-            return JSONObject().put("ok", true)
+            check(saved) { "无法在设备上安全保存登录状态，请检查存储空间后重试" }
         }
     }
 
-    fun logout() {
-        val refreshToken = tokenVault.getRefreshToken()
-        tokenVault.clearTokens()
-        if (!refreshToken.isNullOrBlank()) {
-            val payload = JSONObject().put("refreshToken", refreshToken).toString()
-            val req = Request.Builder()
-                .url("${tokenVault.getApiOrigin()}/api/auth/mobile/logout")
-                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            runCatching { httpClient.newCall(req).execute().close() }
+    fun logout(executor: Executor) {
+        // Detach synchronously. A queued logout must never clear or revoke a
+        // subsequent login, even if the server selection changes in between.
+        val (origin, refreshToken) = synchronized(tokenVault) {
+            val captured = tokenVault.getApiOrigin() to tokenVault.getRefreshToken()
+            tokenVault.clearTokens()
+            captured
+        }
+        if (refreshToken.isNullOrBlank()) return
+        executor.execute {
+            runCatching {
+                val payload = JSONObject().put("refreshToken", refreshToken).toString()
+                val req = Request.Builder()
+                    .url("$origin/api/auth/mobile/logout")
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                sessionClient.newCall(req).execute().close()
+            }
         }
     }
 
@@ -239,22 +299,25 @@ class NetworkGateway(
         path: String,
         headersJson: String,
         bodyText: String,
+        session: NativeRequestSession = tokenVault.captureSession(),
     ): JSONObject {
         val isAbsolute = path.startsWith("http://") || path.startsWith("https://")
-        val targetUrl = if (isAbsolute) path else "${tokenVault.getApiOrigin()}$path"
+        val targetUrl = if (isAbsolute) path else "${session.origin}$path"
         val shouldAttachAuth = !isAbsolute && path.startsWith("/api/") && !path.startsWith("/api/p2p/")
-
+        val token = if (shouldAttachAuth) getValidAccessToken(false, session) else null
+        if (shouldAttachAuth) requireCurrent(session)
         var response = performSingleHttpCall(
             method = method,
             targetUrl = targetUrl,
             headersJson = headersJson,
             bodyText = bodyText,
-            bearerToken = if (shouldAttachAuth) getValidAccessToken(false) else null,
+            bearerToken = token,
         )
 
-        if (response.optInt("status") == 401 && shouldAttachAuth && tokenVault.isAuthenticated()) {
-            val refreshed = getValidAccessToken(true)
+        if (response.optInt("status") == 401 && shouldAttachAuth && token != null) {
+            val refreshed = getValidAccessToken(true, session, token)
             if (!refreshed.isNullOrBlank()) {
+                requireCurrent(session)
                 response = performSingleHttpCall(
                     method = method,
                     targetUrl = targetUrl,
@@ -311,7 +374,8 @@ class NetworkGateway(
             builder.header("X-DualLane-Native-Version-Code", tokenVault.bundledConfig.versionCode.toString())
         }
 
-        httpClient.newCall(builder.build()).execute().use { res ->
+        val client = if (bearerToken.isNullOrBlank()) httpClient else sessionClient
+        client.newCall(builder.build()).execute().use { res ->
             val respText = res.body?.string().orEmpty()
             return JSONObject().apply {
                 put("status", res.code)
@@ -328,9 +392,10 @@ class NetworkGateway(
         val cacheable: Boolean,
         val immutable: Boolean,
         val staleAfterMs: Long,
+        val session: NativeRequestSession?,
     )
 
-    private fun classifyWebViewTarget(url: Uri): ResolvedMediaTarget? {
+    private fun classifyWebViewTarget(url: Uri, session: NativeRequestSession): ResolvedMediaTarget? {
         val host = url.host?.lowercase() ?: return null
         if (host == "avatars.githubusercontent.com") {
             val rawUrl = url.toString()
@@ -341,6 +406,7 @@ class NetworkGateway(
                 cacheable = true,
                 immutable = false,
                 staleAfterMs = 30L * 60L * 1000L,
+                session = null,
             )
         }
         if (host != "appassets.androidplatform.net") return null
@@ -352,7 +418,7 @@ class NetworkGateway(
 
         val query = url.encodedQuery
         val fullPath = if (query.isNullOrBlank()) path else "$path?$query"
-        val apiOrigin = tokenVault.getApiOrigin()
+        val apiOrigin = session.origin
         val targetUrl = "$apiOrigin$fullPath"
         val needsAuth = path.startsWith("/api/") && !path.startsWith("/api/p2p/")
 
@@ -374,18 +440,20 @@ class NetworkGateway(
 
         return ResolvedMediaTarget(
             targetUrl = targetUrl,
-            cacheKey = "origin:$apiOrigin$fullPath",
+            cacheKey = session.mediaCacheKey(fullPath, needsAuth) ?: return null,
             needsAuth = needsAuth,
             cacheable = cacheable,
             immutable = immutable,
             staleAfterMs = staleAfterMs,
+            session = session.takeIf { needsAuth },
         )
     }
 
-    private fun buildCachedWebResourceResponse(hit: CachedMediaHit): WebResourceResponse {
+    private fun buildCachedWebResourceResponse(hit: CachedMediaHit, target: ResolvedMediaTarget): WebResourceResponse {
+        target.session?.let { requireCurrent(it) }
         val headers = mutableMapOf(
             "Access-Control-Allow-Origin" to "*",
-            "Cache-Control" to "public, max-age=604800",
+            "Cache-Control" to if (target.needsAuth) "private, no-store" else "public, max-age=604800",
             "Content-Length" to hit.byteSize.toString(),
         )
         if (!hit.etag.isNullOrBlank()) {
@@ -402,8 +470,7 @@ class NetworkGateway(
     }
 
     private fun revalidateCachedMedia(target: ResolvedMediaTarget, existingEtag: String?) {
-        val token = if (target.needsAuth) getValidAccessToken(false) else null
-        executeRawGet(target.targetUrl, token, existingEtag).use { res ->
+        fetchMedia(target, existingEtag).use { res ->
             if (res.code == 304) {
                 mediaDiskCache.touchFetchedAt(target.cacheKey)
                 return
@@ -428,7 +495,8 @@ class NetworkGateway(
     }
 
     fun prefetchMediaUrls(rawUrls: List<String>) {
-        val origin = tokenVault.getApiOrigin()
+        val session = tokenVault.captureSession()
+        val origin = session.origin
         for (raw in rawUrls) {
             val cleaned = raw.trim()
             if (cleaned.isEmpty()) continue
@@ -442,15 +510,14 @@ class NetworkGateway(
                 else -> null
             } ?: continue
 
-            val target = classifyWebViewTarget(syntheticUri) ?: continue
+            val target = classifyWebViewTarget(syntheticUri, session) ?: continue
             if (!target.cacheable) continue
             if (mediaDiskCache.get(target.cacheKey) != null) continue
 
             mediaDiskCache.schedulePrefetch {
                 synchronized(mediaDiskCache.keyLock(target.cacheKey)) {
                     if (mediaDiskCache.get(target.cacheKey) != null) return@synchronized
-                    val token = if (target.needsAuth) getValidAccessToken(false) else null
-                    executeRawGet(target.targetUrl, token, null).use { res ->
+                    fetchMedia(target).use { res ->
                         if (!res.isSuccessful) return@use
                         val contentType = (res.header("Content-Type") ?: "application/octet-stream")
                             .substringBefore(';')
@@ -474,42 +541,26 @@ class NetworkGateway(
     }
 
     fun interceptWebViewRequest(url: Uri): WebResourceResponse? {
-        val target = classifyWebViewTarget(url) ?: return null
-
-        if (target.cacheable) {
-            val hit = mediaDiskCache.get(target.cacheKey)
-            if (hit != null) {
-                if (!target.immutable && System.currentTimeMillis() - hit.fetchedAtMs > target.staleAfterMs) {
-                    mediaDiskCache.scheduleRevalidateOnce(target.cacheKey) {
-                        revalidateCachedMedia(target, hit.etag)
-                    }
-                }
-                return buildCachedWebResourceResponse(hit)
-            }
-        }
+        val target = classifyWebViewTarget(url, tokenVault.captureSession()) ?: return null
 
         return try {
             if (target.cacheable) {
                 synchronized(mediaDiskCache.keyLock(target.cacheKey)) {
-                    mediaDiskCache.get(target.cacheKey)?.let { secondHit ->
-                        return buildCachedWebResourceResponse(secondHit)
+                    mediaDiskCache.get(target.cacheKey)?.let { hit ->
+                        if (!target.immutable && System.currentTimeMillis() - hit.fetchedAtMs > target.staleAfterMs) {
+                            mediaDiskCache.scheduleRevalidateOnce(target.cacheKey) {
+                                revalidateCachedMedia(target, hit.etag)
+                            }
+                        }
+                        return buildCachedWebResourceResponse(hit, target)
                     }
-                    var res = executeRawGet(
-                        target.targetUrl,
-                        if (target.needsAuth) getValidAccessToken(false) else null,
-                        null,
-                    )
-                    if (res.code == 401 && target.needsAuth && tokenVault.isAuthenticated()) {
-                        res.close()
-                        val refreshed = getValidAccessToken(true)
-                        res = executeRawGet(target.targetUrl, refreshed, null)
-                    }
-                    res.use { r ->
+                    fetchMedia(target).use { r ->
                         val contentTypeHeader = r.header("Content-Type") ?: "application/octet-stream"
                         val mimeType = contentTypeHeader.substringBefore(';').trim().ifBlank { "application/octet-stream" }
                         val charset = contentTypeHeader.substringAfter("charset=", "").trim().ifBlank { null }
                         val bytes = r.body?.bytes() ?: ByteArray(0)
                         val etag = r.header("ETag")
+                        target.session?.let { requireCurrent(it) }
 
                         if (r.isSuccessful && mimeType.startsWith("image/") && bytes.isNotEmpty() && bytes.size <= 16 * 1024 * 1024) {
                             mediaDiskCache.put(
@@ -521,7 +572,7 @@ class NetworkGateway(
                             )
                             val headers = mutableMapOf(
                                 "Access-Control-Allow-Origin" to "*",
-                                "Cache-Control" to "public, max-age=604800",
+                                "Cache-Control" to if (target.needsAuth) "private, no-store" else "public, max-age=604800",
                                 "Content-Length" to bytes.size.toString(),
                             )
                             if (!etag.isNullOrBlank()) headers["ETag"] = etag
@@ -539,6 +590,7 @@ class NetworkGateway(
                             "Access-Control-Allow-Origin" to "*",
                         )
                         r.header("Cache-Control")?.let { responseHeaders["Cache-Control"] = it }
+                        if (target.needsAuth) responseHeaders["Cache-Control"] = "private, no-store"
                         r.header("Content-Disposition")?.let { responseHeaders["Content-Disposition"] = it }
                         if (!etag.isNullOrBlank()) responseHeaders["ETag"] = etag
                         val reason = r.message.ifBlank { if (r.isSuccessful) "OK" else "Error" }
@@ -554,16 +606,7 @@ class NetworkGateway(
                 }
             }
 
-            var res = executeRawGet(
-                target.targetUrl,
-                if (target.needsAuth) getValidAccessToken(false) else null,
-                null,
-            )
-            if (res.code == 401 && target.needsAuth && tokenVault.isAuthenticated()) {
-                res.close()
-                val refreshed = getValidAccessToken(true)
-                res = executeRawGet(target.targetUrl, refreshed, null)
-            }
+            val res = fetchMedia(target)
 
             val contentTypeHeader = res.header("Content-Type") ?: "application/octet-stream"
             val mimeType = contentTypeHeader.substringBefore(';').trim().ifBlank { "application/octet-stream" }
@@ -573,6 +616,7 @@ class NetworkGateway(
                 "Access-Control-Allow-Origin" to "https://appassets.androidplatform.net",
             )
             res.header("Cache-Control")?.let { responseHeaders["Cache-Control"] = it }
+            if (target.needsAuth) responseHeaders["Cache-Control"] = "private, no-store"
             res.header("Content-Disposition")?.let { responseHeaders["Content-Disposition"] = it }
             res.header("ETag")?.let { responseHeaders["ETag"] = it }
 
@@ -599,6 +643,54 @@ class NetworkGateway(
         }
     }
 
+    private fun fetchMedia(target: ResolvedMediaTarget, etag: String? = null): okhttp3.Response {
+        val session = target.session ?: return executeRawGet(target.targetUrl, null, etag)
+        return fetchProtectedResource(target.targetUrl, session, etag)
+    }
+
+    private fun fetchProtectedResource(targetUrl: String, session: NativeRequestSession, etag: String?): okhttp3.Response {
+        val token = getValidAccessToken(false, session) ?: throw IllegalStateException("登录状态已失效")
+        requireCurrent(session)
+        var response = executeRawGet(targetUrl, token, etag)
+        if (response.code == 401) {
+            response.close()
+            val refreshed = getValidAccessToken(true, session, token) ?: throw IllegalStateException("登录状态已失效")
+            requireCurrent(session)
+            response = executeRawGet(targetUrl, refreshed, etag)
+        }
+        if (!tokenVault.isCurrentSession(session)) {
+            response.close()
+            throw IllegalStateException("登录状态已改变")
+        }
+        return response
+    }
+
+    fun saveWorkspaceAttachment(attachmentId: String, destination: Uri, session: NativeRequestSession) {
+        val path = workspaceDownloadPath(attachmentId) ?: throw WorkspaceExportFailure("附件标识无效")
+        if (destination.scheme != "content") throw WorkspaceExportFailure("请选择有效的保存位置")
+        requireCurrent(session)
+        fetchProtectedResource(session.origin + path, session, null).use { response ->
+            checkWorkspaceDownloadResponse(response.code, response.header("Content-Disposition"))
+            val body = response.body ?: throw WorkspaceExportFailure("无法读取附件")
+            requireCurrent(session)
+            val resolver = appContext.contentResolver
+            val stream = resolver.openOutputStream(destination, "wt") ?: throw WorkspaceExportFailure("无法写入所选位置")
+            try {
+                stream.use { output ->
+                    copyWorkspaceDownload(body.byteStream(), output, body.contentLength()) {
+                        tokenVault.isCurrentSession(session)
+                    }
+                }
+                requireCurrent(session)
+            } catch (err: Exception) {
+                // The system just created this document. Avoid leaving partial
+                // contents on failure, without deleting any provider files.
+                runCatching { resolver.openOutputStream(destination, "wt")?.close() }
+                throw err
+            }
+        }
+    }
+
     private fun executeRawGet(targetUrl: String, bearerToken: String?, ifNoneMatch: String?): okhttp3.Response {
         val builder = Request.Builder().url(targetUrl).get()
         if (targetUrl.startsWith("${tokenVault.getApiOrigin()}/api/")) {
@@ -610,10 +702,17 @@ class NetworkGateway(
         if (!ifNoneMatch.isNullOrBlank()) {
             builder.header("If-None-Match", ifNoneMatch)
         }
-        return httpClient.newCall(builder.build()).execute()
+        val client = if (bearerToken.isNullOrBlank()) httpClient else sessionClient
+        return client.newCall(builder.build()).execute()
     }
 
-    fun uploadConversationFile(conversationId: String, media: PickedMediaEntry): JSONObject {
+    private fun requireWorkspaceSelection(media: PickedMediaEntry, session: NativeRequestSession) {
+        requireCurrent(session)
+        check(session.canUploadSelection(media.selectedBy)) { "登录状态已改变，请重新选择文件" }
+    }
+
+    fun uploadConversationFile(conversationId: String, media: PickedMediaEntry, session: NativeRequestSession): JSONObject {
+        requireWorkspaceSelection(media, session)
         val reserveBody = JSONObject().apply {
             put("fileName", media.name)
             put("mimeType", media.mimeType)
@@ -622,6 +721,7 @@ class NetworkGateway(
             put("conversationId", conversationId)
         }
         val reserveResp = executeApiCall(
+            session = session,
             method = "POST",
             path = "/api/workspace/files/uploads/reserve",
             headersJson = "{}",
@@ -655,6 +755,7 @@ class NetworkGateway(
                     val buffer = readChunkExactOrEof(stream, partSize)
                     val shaHex = sha256Hex(buffer)
                     executeBinaryUpload(
+                        session = session,
                         method = "PUT",
                         path = "/api/workspace/files/uploads/$encodedUploadId/parts/$partNumber",
                         contentType = "application/octet-stream",
@@ -664,6 +765,7 @@ class NetworkGateway(
                 }
             }
             val completeResp = executeApiCall(
+                session = session,
                 method = "POST",
                 path = "/api/workspace/files/uploads/$encodedUploadId/complete",
                 headersJson = "{}",
@@ -680,6 +782,7 @@ class NetworkGateway(
         } else {
             val bytes = readAllMediaBytes(media.uri, 64L * 1024L * 1024L)
             val putJson = executeBinaryUpload(
+                session = session,
                 method = "PUT",
                 path = "/api/workspace/files/uploads/$encodedUploadId/content",
                 contentType = "application/octet-stream",
@@ -721,6 +824,7 @@ class NetworkGateway(
         fileName: String,
         mimeType: String,
         bytes: ByteArray,
+        session: NativeRequestSession,
     ): JSONObject {
         val reserveBody = JSONObject().apply {
             put("fileName", fileName)
@@ -730,6 +834,7 @@ class NetworkGateway(
             put("conversationId", conversationId)
         }
         val reserveResp = executeApiCall(
+            session = session,
             method = "POST",
             path = "/api/workspace/files/uploads/reserve",
             headersJson = "{}",
@@ -759,6 +864,7 @@ class NetworkGateway(
                     val buffer = readChunkExactOrEof(stream, partSize)
                     val shaHex = sha256Hex(buffer)
                     executeBinaryUpload(
+                        session = session,
                         method = "PUT",
                         path = "/api/workspace/files/uploads/$encodedUploadId/parts/$partNumber",
                         contentType = "application/octet-stream",
@@ -768,6 +874,7 @@ class NetworkGateway(
                 }
             }
             val completeResp = executeApiCall(
+                session = session,
                 method = "POST",
                 path = "/api/workspace/files/uploads/$encodedUploadId/complete",
                 headersJson = "{}",
@@ -783,6 +890,7 @@ class NetworkGateway(
             }
         } else {
             val putJson = executeBinaryUpload(
+                session = session,
                 method = "PUT",
                 path = "/api/workspace/files/uploads/$encodedUploadId/content",
                 contentType = "application/octet-stream",
@@ -821,7 +929,9 @@ class NetworkGateway(
         media: PickedMediaEntry,
         collectionId: String,
         addToLibrary: Boolean,
+        session: NativeRequestSession,
     ): JSONObject {
+        requireWorkspaceSelection(media, session)
         val bytes = readAllMediaBytes(media.uri, 10L * 1024L * 1024L)
         val queryParts = mutableListOf<String>()
         if (collectionId.isNotBlank()) {
@@ -834,6 +944,7 @@ class NetworkGateway(
         val encodedName = URLEncoder.encode(media.name, "UTF-8").replace("+", "%20")
 
         return executeBinaryUpload(
+            session = session,
             method = "POST",
             path = "/api/workspace/me/emotes$qs",
             contentType = media.mimeType.ifBlank { "image/png" },
@@ -842,9 +953,11 @@ class NetworkGateway(
         )
     }
 
-    fun uploadBinaryAvatar(targetPath: String, media: PickedMediaEntry): JSONObject {
+    fun uploadBinaryAvatar(targetPath: String, media: PickedMediaEntry, session: NativeRequestSession): JSONObject {
+        requireWorkspaceSelection(media, session)
         val bytes = readAllMediaBytes(media.uri, 8L * 1024L * 1024L)
         val out = executeBinaryUpload(
+            session = session,
             method = "PUT",
             path = targetPath,
             contentType = media.mimeType.ifBlank { "image/png" },
@@ -875,19 +988,23 @@ class NetworkGateway(
     }
 
     private fun executeBinaryUpload(
+        session: NativeRequestSession,
         method: String,
         path: String,
         contentType: String,
         bytes: ByteArray,
         extraHeaders: Map<String, String> = emptyMap(),
     ): JSONObject {
-        val url = "${tokenVault.getApiOrigin()}$path"
-        var token = getValidAccessToken(false)
+        val url = "${session.origin}$path"
+        val token = getValidAccessToken(false, session) ?: throw IllegalStateException("登录状态已失效")
+        requireCurrent(session)
         var res = performBinaryCall(method, url, contentType, bytes, token, extraHeaders)
-        if (res.first == 401 && tokenVault.isAuthenticated()) {
-            token = getValidAccessToken(true)
-            res = performBinaryCall(method, url, contentType, bytes, token, extraHeaders)
+        if (res.first == 401) {
+            val refreshed = getValidAccessToken(true, session, token) ?: throw IllegalStateException("登录状态已失效")
+            requireCurrent(session)
+            res = performBinaryCall(method, url, contentType, bytes, refreshed, extraHeaders)
         }
+        requireCurrent(session)
         if (res.first !in 200..299) {
             throw IllegalStateException(extractApiErrorMessage(res.second, "上传请求失败 (${res.first})"))
         }
@@ -913,7 +1030,7 @@ class NetworkGateway(
             builder.header(k, v)
         }
         builder.header("X-DualLane-Native-Version-Code", tokenVault.bundledConfig.versionCode.toString())
-        httpClient.newCall(builder.build()).execute().use { resp ->
+        sessionClient.newCall(builder.build()).execute().use { resp ->
             return resp.code to resp.body?.string().orEmpty()
         }
     }

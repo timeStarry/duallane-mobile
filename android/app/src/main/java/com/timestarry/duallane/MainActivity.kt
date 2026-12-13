@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.ActionMode
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
@@ -46,9 +47,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var nativeBridge: NativeBridge
 
     private var webView: WebView? = null
+    @Volatile private var webSelection: ActionMode? = null
     private var isPageLoaded = false
     private var pendingDeepLink: String? = null
     private var pendingPickerCallback: ((List<Uri>) -> Unit)? = null
+    private var pendingExportCallback: ((Uri?) -> Unit)? = null
     private var pendingInstallApk: File? = null
 
     private var lastSafeTopPx = 0
@@ -93,21 +96,20 @@ class MainActivity : ComponentActivity() {
         cb?.invoke(uris)
     }
 
-    private var lastPermRequestLaunchMs = 0L
-    private var openSettingsOnFastDeny = false
+    private val createExportDocument = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val cb = pendingExportCallback
+        pendingExportCallback = null
+        cb?.invoke(uri?.takeIf { it.scheme == "content" })
+    }
 
+    private val notificationPrompt = NotificationPermissionPrompt()
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        val fastDenied = !granted && openSettingsOnFastDeny &&
-            (System.currentTimeMillis() - lastPermRequestLaunchMs) < 350L
-        openSettingsOnFastDeny = false
-        if (fastDenied) {
-            openAppNotificationSettings()
-        }
-        if (isPageLoaded) {
-            nativeBridge.emitAppResumed()
-        }
+        notificationPrompt.finish(granted)
+        if (isPageLoaded) nativeBridge.emitAppResumed()
     }
 
     private val requestInstallPackagesLauncher = registerForActivityResult(
@@ -249,7 +251,6 @@ class MainActivity : ComponentActivity() {
         wv.loadUrl(START_ASSET_URL)
 
         if (tokenVault.isAuthenticated()) {
-            maybePromptNotificationPermission()
             PushKeepAliveService.syncServiceState(applicationContext)
         }
     }
@@ -287,7 +288,30 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onActionModeStarted(mode: ActionMode) {
+        super.onActionModeStarted(mode)
+        if (mode.type == ActionMode.TYPE_FLOATING && webView?.hasFocus() == true) {
+            webSelection = mode
+        }
+    }
+
+    override fun onActionModeFinished(mode: ActionMode) {
+        if (webSelection === mode) webSelection = null
+        super.onActionModeFinished(mode)
+    }
+
+    internal fun dismissWebSelection() {
+        // A deferred close for an old editor must not end a new selection.
+        val pending = webSelection ?: return
+        runOnUiThread {
+            if (pending === webSelection && !isDestroyed) pending.finish()
+        }
+    }
+
     override fun onDestroy() {
+        webSelection = null
+        pendingPickerCallback = null
+        pendingExportCallback = null
         realtimeManager.detachUi()
         webView?.apply {
             removeJavascriptInterface("DualLaneNative")
@@ -304,12 +328,13 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingUri(uri: Uri) {
         if (uri.scheme == "com.timestarry.duallane" && uri.host == "oauth") {
+            val session = networkGateway.tokenVault.captureSession()
+            if (session.sessionId != null) return
             ioExecutor.execute {
                 try {
-                    networkGateway.completeGitHubOAuth(uri)
+                    networkGateway.completeGitHubOAuth(uri, session)
                     PushKeepAliveService.syncServiceState(applicationContext)
                     nativeBridge.emitOAuthResult(true, "")
-                    runOnUiThread { maybePromptNotificationPermission() }
                 } catch (err: Throwable) {
                     nativeBridge.emitOAuthResult(false, err.message ?: "GitHub 授权换取凭证失败")
                 }
@@ -386,6 +411,10 @@ class MainActivity : ComponentActivity() {
     }
 
     fun launchMediaPicker(mode: String, multiple: Boolean, callback: (List<Uri>) -> Unit) {
+        if (pendingPickerCallback != null) {
+            callback(emptyList())
+            return
+        }
         pendingPickerCallback = callback
         try {
             if (mode == "image") {
@@ -406,6 +435,17 @@ class MainActivity : ComponentActivity() {
         } catch (_: Throwable) {
             pendingPickerCallback = null
             callback(emptyList())
+        }
+    }
+
+    fun chooseExportDestination(name: String, callback: (Uri?) -> Unit) {
+        check(pendingExportCallback == null) { "请先完成上一个文件的保存" }
+        pendingExportCallback = callback
+        try {
+            createExportDocument.launch(privateFileName(name))
+        } catch (err: Exception) {
+            pendingExportCallback = null
+            throw err
         }
     }
 
@@ -437,6 +477,7 @@ class MainActivity : ComponentActivity() {
 
     fun reloadForOtaUpdate() {
         isPageLoaded = false
+        appUpdateManager.prepareBootState()
         startOtaWatchdog()
         webView?.apply {
             clearCache(false)
@@ -519,23 +560,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun canPromptForNotifications(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
+    fun notificationSettingsOnly(): Boolean = notificationPrompt.settingsOnly(canPromptForNotifications())
+
     fun requestNotificationPermissionOrSettings() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val permGranted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!permGranted) {
-                lastPermRequestLaunchMs = System.currentTimeMillis()
-                openSettingsOnFastDeny = true
-                val launched = runCatching {
-                    requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }.isSuccess
-                if (launched) return
-                openSettingsOnFastDeny = false
+        when (notificationPrompt.begin(canPromptForNotifications(), isNotificationsGranted())) {
+            NotificationPermissionPrompt.Action.IGNORE -> return
+            NotificationPermissionPrompt.Action.SETTINGS -> openAppNotificationSettings()
+            NotificationPermissionPrompt.Action.REQUEST -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    runCatching {
+                        requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }.onFailure {
+                        notificationPrompt.finish(granted = false)
+                        if (isPageLoaded) nativeBridge.emitAppResumed()
+                    }
+                }
             }
         }
-        openAppNotificationSettings()
     }
 
     private fun openAppNotificationSettings() {
@@ -552,20 +597,6 @@ class MainActivity : ComponentActivity() {
                         Uri.parse("package:$packageName")
                     )
                 )
-            }
-        }
-    }
-
-    private fun maybePromptNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                runCatching {
-                    requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
             }
         }
     }
