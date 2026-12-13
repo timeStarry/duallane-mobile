@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Plus, Settings2, Share2, Sparkles } from "lucide-react";
 import { mobileApi, type CustomEmoteDTO } from "@/shared/api";
-import { getBuiltInEmote, resolveAssetUrl, resolveLibraryStickerSrc, visibleEmotePacks } from "@/shared/emotes";
+import { getBuiltInEmote, resolveAssetUrl, resolveLibraryStickerSrc, visibleEmotePacks, type EmotePack } from "@/shared/emotes";
 import { useEmoteStore } from "@/store/emote-store";
 import { useNavStore } from "@/store/nav-store";
 import { useWorkspaceStore } from "@/store/workspace-store";
@@ -34,49 +34,134 @@ function saveRecentEmojis(list: string[]) {
   }
 }
 
-export function StickerDrawer({
-  open,
-  conversationId,
-  onInsertToken,
-  onSendBuiltInSticker,
-}: {
-  open: boolean;
+function EmojiGrid({ pack, loadRecent, updateRecent, onInsert }: {
+  pack: EmotePack;
+  loadRecent: () => string[];
+  updateRecent: (list: string[]) => void;
+  onInsert: (token: string) => void;
+}) {
+  // Record every pick, but keep both rows stationary until the next visit.
+  const [visibleRecent] = useState(loadRecent);
+  const latest = useRef(visibleRecent);
+  const pick = (value: string) => {
+    const emoji = value.trim();
+    if (!emoji) return;
+    latest.current = [emoji, ...latest.current.filter((item) => item !== emoji)].slice(0, MAX_RECENT_EMOJIS);
+    updateRecent(latest.current);
+    onInsert(emoji);
+  };
+  const button = (value: string, key: string) => (
+    <button key={key} type="button" onClick={() => pick(value)}
+      className="flex h-11 min-w-11 shrink-0 items-center justify-center rounded-xl text-[22px] active:bg-[var(--dl-card)]">
+      {value}
+    </button>
+  );
+  return (
+    <>
+      {visibleRecent.length > 0 && (
+        <div data-testid="recent-emojis-section" className="mb-2 border-b border-[var(--dl-border)] pb-1">
+          <div className="px-1 text-xs text-[var(--dl-text-muted)]">最近使用</div>
+          <div className="flex gap-1 overflow-x-auto overscroll-x-contain no-scrollbar">
+            {visibleRecent.map((emoji) => button(emoji, emoji))}
+          </div>
+        </div>
+      )}
+      {visibleRecent.length > 0 && <div className="px-1 text-xs text-[var(--dl-text-muted)]">全部表情</div>}
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(44px,1fr))] gap-1">
+        {pack.items.map((item) => button(item.value || item.token, item.id))}
+      </div>
+    </>
+  );
+}
+
+interface PickerProps {
   conversationId?: string;
   onInsertToken: (token: string) => void;
   onSendBuiltInSticker: (token: string) => void;
+}
+
+export function StickerDrawer({ open, ...props }: PickerProps & { open: boolean }) {
+  const [selectedTabId, setSelectedTabId] = useState<string>();
+  const [privateRecent, setPrivateRecent] = useState<string[]>([]);
+  if (!open) return null;
+  return (
+    <OpenStickerDrawer
+      {...props}
+      selectedTabId={selectedTabId}
+      setSelectedTabId={setSelectedTabId}
+      privateRecent={privateRecent}
+      setPrivateRecent={setPrivateRecent}
+    />
+  );
+}
+
+function OpenStickerDrawer({
+  conversationId, onInsertToken, onSendBuiltInSticker,
+  selectedTabId, setSelectedTabId, privateRecent, setPrivateRecent,
+}: PickerProps & {
+  selectedTabId?: string;
+  setSelectedTabId: (id: string) => void;
+  privateRecent: string[];
+  setPrivateRecent: (list: string[]) => void;
 }) {
-  const favoriteEmotes = useEmoteStore((s) => s.favoriteEmotes);
-  const getOrderedTabs = useEmoteStore((s) => s.getOrderedTabs);
-  const moveTab = useEmoteStore((s) => s.moveTab);
+  const workspace = useEmoteStore((state) => conversationId ? state : null);
+  const favoriteEmotes = workspace?.favoriteEmotes || [];
   const updateUserPreferences = useWorkspaceStore((s) => s.updateUserPreferences);
   const sendCustomSticker = useWorkspaceStore((s) => s.sendCustomSticker);
   const sendStickerPackShare = useWorkspaceStore((s) => s.sendStickerPackShare);
   const setStickerStudioOpen = useNavStore((s) => s.setStickerStudioOpen);
   const showToast = useNavStore((s) => s.showToast);
 
-  const tabs = getOrderedTabs();
-  const [selectedTabId, setSelectedTabId] = useState<string>("favorites");
+  // Private rooms expose only built-in packs and keep usage in memory.
+  const tabs = workspace ? workspace.getOrderedTabs() : visibleEmotePacks.map((pack) => ({
+    id: pack.id, label: pack.label, kind: "builtin" as const, packId: pack.id,
+  }));
+  // Resolve the default once per opening so a late library refresh cannot switch packs mid-tap.
+  const [openingTabId] = useState(() => {
+    const first = tabs[0];
+    if (first?.kind === "favorites" && !favoriteEmotes.length &&
+      !workspace?.tabOrder.includes(first.id) && tabs.some((tab) => tab.id === "emoji")) return "emoji";
+    return first?.id;
+  });
   const [reorderMode, setReorderMode] = useState(false);
-  const [recentEmojis, setRecentEmojis] = useState<string[]>(() => loadRecentEmojis());
+  const stripRef = useRef<HTMLDivElement>(null);
 
-  if (!open) return null;
-
-  const activeTab = tabs.find((t) => t.id === selectedTabId) || tabs[0];
+  const activeTab = tabs.find((t) => t.id === selectedTabId) || tabs.find((t) => t.id === openingTabId) || tabs[0];
   const activeIdx = tabs.findIndex((t) => t.id === activeTab?.id);
 
-  const handleMove = (dir: "left" | "right") => {
-    if (!activeTab) return;
-    const nextOrder = moveTab(activeTab.id, dir);
-    void updateUserPreferences({ emoteTabOrder: nextOrder });
-  };
+  useLayoutEffect(() => {
+    const strip = stripRef.current;
+    const button = strip?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+    if (!strip || !button) return;
+    const updateEdges = () => {
+      const left = strip.scrollLeft > 1 ? 14 : 0;
+      const right = strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 1 ? 14 : 0;
+      strip.style.maskImage = left || right
+        ? `linear-gradient(to right, transparent, black ${left}px, black calc(100% - ${right}px), transparent)`
+        : "none";
+    };
+    // Only scroll the strip. scrollIntoView also moves the chat and keyboard viewport.
+    const reveal = () => {
+      const bounds = strip.getBoundingClientRect();
+      const item = button.getBoundingClientRect();
+      if (item.left < bounds.left + 14) strip.scrollLeft += item.left - bounds.left - 14;
+      else if (item.right > bounds.right - 14) strip.scrollLeft += item.right - bounds.right + 14;
+      updateEdges();
+    };
+    reveal();
+    strip.addEventListener("scroll", updateEdges, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reveal);
+    observer?.observe(strip);
+    return () => {
+      observer?.disconnect();
+      strip.removeEventListener("scroll", updateEdges);
+    };
+  }, [activeTab?.id, activeIdx, tabs.length]);
 
-  const handlePickUnicodeEmoji = (val: string) => {
-    const clean = val.trim();
-    if (!clean) return;
-    const next = [clean, ...recentEmojis.filter((x) => x !== clean)].slice(0, MAX_RECENT_EMOJIS);
-    setRecentEmojis(next);
-    saveRecentEmojis(next);
-    onInsertToken(clean);
+  const handleMove = (dir: "left" | "right") => {
+    if (!activeTab || !workspace) return;
+    const nextOrder = workspace.moveTab(activeTab.id, dir);
+    void updateUserPreferences({ emoteTabOrder: nextOrder });
   };
 
   const handleSendStickerItem = (em: CustomEmoteDTO) => {
@@ -96,75 +181,82 @@ export function StickerDrawer({
 
   const handleShareCollection = async (collectionId: string) => {
     if (!conversationId) return;
+    const epoch = useWorkspaceStore.getState().sessionEpoch;
     try {
       const res = await mobileApi.createEmoteCollectionShare(collectionId);
-      await sendStickerPackShare(conversationId, res.share);
+      if (useWorkspaceStore.getState().sessionEpoch !== epoch || useNavStore.getState().activeChatId !== conversationId) return;
+      if (!await sendStickerPackShare(conversationId, res.share)) return;
       showToast("已发送表情包卡片到当前会话", "success");
     } catch {
+      if (useWorkspaceStore.getState().sessionEpoch !== epoch) return;
       showToast("生成表情包分享卡片失败", "warning");
     }
   };
 
   return (
-    <div className="h-[268px] border-t border-[var(--dl-border)] bg-[var(--dl-surface)] flex flex-col shrink-0 select-none">
+    <div className="flex h-[268px] max-h-[50dvh] min-w-0 shrink-0 select-none flex-col border-t border-[var(--dl-border)] bg-[var(--dl-surface)]">
       {/* Reorderable Tab Strip */}
-      <div className="flex items-center gap-1 px-2 py-1.5 border-b border-[var(--dl-border)] overflow-x-auto no-scrollbar shrink-0">
-        {tabs.map((t) => {
-          const active = t.id === activeTab?.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setSelectedTabId(t.id)}
-              className={`px-3 py-1 rounded-full text-[12px] font-medium whitespace-nowrap transition ${
-                active
-                  ? "bg-[var(--dl-accent)] text-white shadow-2xs"
-                  : "text-[var(--dl-text-muted)] bg-[var(--dl-card)]/60"
-              }`}
-            >
-              {t.label}
-            </button>
-          );
-        })}
+      <div className="flex min-w-0 shrink-0 items-center gap-1 border-b border-[var(--dl-border)] px-2">
+        <div ref={stripRef} role="group" aria-label="表情分类"
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overscroll-x-contain no-scrollbar">
+          {tabs.map((tab) => {
+            const active = tab.id === activeTab?.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                aria-pressed={active}
+                title={tab.label}
+                onClick={() => setSelectedTabId(tab.id)}
+                className="flex h-11 min-w-11 max-w-[min(132px,90%)] shrink-0 items-center rounded-full text-[13px] font-medium"
+              >
+                <span className={`w-full truncate rounded-full px-3 py-1.5 leading-5 ${
+                  active ? "bg-[var(--dl-accent)] text-on-accent" : "text-[var(--dl-text-muted)]"
+                }`}>
+                  {tab.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
 
-        <div className="ml-auto flex items-center gap-1 pl-2 shrink-0">
+        {conversationId && <div className="flex shrink-0 items-center border-l border-[var(--dl-border)]">
           <button
             type="button"
             onClick={() => setReorderMode((v) => !v)}
             aria-label="调整表情栏顺序"
-            className={`p-1.5 rounded-full ${
+            aria-pressed={reorderMode}
+            className={`flex size-11 items-center justify-center rounded-full ${
               reorderMode
                 ? "bg-[var(--dl-accent-soft)] text-[var(--dl-accent)]"
                 : "text-[var(--dl-text-muted)]"
             }`}
           >
-            <Settings2 size={15} />
+            <Settings2 size={18} />
           </button>
-          {conversationId && (
-            <button
-              type="button"
-              onClick={() => setStickerStudioOpen(true)}
-              className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] flex items-center gap-1"
-            >
-              <Sparkles size={12} />
-              <span>工坊</span>
-            </button>
-          )}
-        </div>
+          <button
+            type="button"
+            onClick={() => setStickerStudioOpen(true)}
+            className="flex h-11 min-w-11 items-center justify-center gap-1 px-1 text-xs font-semibold text-[var(--dl-accent)]"
+          >
+            <Sparkles size={15} />
+            <span>工坊</span>
+          </button>
+        </div>}
       </div>
 
       {/* Optional Tab Reorder Controls */}
-      {reorderMode && activeTab && (
-        <div className="px-3 py-1.5 bg-[var(--dl-card)] border-b border-[var(--dl-border)] flex items-center justify-between text-[12px]">
-          <span className="text-[var(--dl-text-muted)]">
-            调整「<strong className="text-[var(--dl-text)]">{activeTab.label}</strong>」标签顺序
+      {conversationId && reorderMode && activeTab && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--dl-border)] bg-[var(--dl-card)] px-3 text-xs">
+          <span className="min-w-0 truncate text-[var(--dl-text-muted)]">
+            移动「<strong className="text-[var(--dl-text)]">{activeTab.label}</strong>」
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               disabled={activeIdx <= 0}
               onClick={() => handleMove("left")}
-              className="px-2.5 py-1 rounded-lg bg-[var(--dl-surface)] border border-[var(--dl-border)] disabled:opacity-40 flex items-center gap-1"
+              className="flex h-11 min-w-11 items-center gap-1 px-2 text-accent disabled:opacity-40"
             >
               <ArrowLeft size={12} /> 左移
             </button>
@@ -172,7 +264,7 @@ export function StickerDrawer({
               type="button"
               disabled={activeIdx >= tabs.length - 1}
               onClick={() => handleMove("right")}
-              className="px-2.5 py-1 rounded-lg bg-[var(--dl-surface)] border border-[var(--dl-border)] disabled:opacity-40 flex items-center gap-1"
+              className="flex h-11 min-w-11 items-center gap-1 px-2 text-accent disabled:opacity-40"
             >
               右移 <ArrowRight size={12} />
             </button>
@@ -181,10 +273,11 @@ export function StickerDrawer({
       )}
 
       {/* Sticker / Emoji Grid */}
-      <div className="flex-1 overflow-y-auto p-2.5">
+      <div key={activeTab?.id} role="region" aria-label="表情列表"
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain p-2.5">
         {activeTab?.kind === "favorites" && (
           <div>
-            <div className="grid grid-cols-5 gap-2">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(64px,1fr))] gap-2">
               {conversationId && (
                 <button
                   type="button"
@@ -192,7 +285,7 @@ export function StickerDrawer({
                   className="aspect-square rounded-2xl border border-dashed border-[var(--dl-border)] flex flex-col items-center justify-center gap-1 text-[var(--dl-text-muted)] active:bg-[var(--dl-card)]"
                 >
                   <Plus size={20} />
-                  <span className="text-[10px]">添加</span>
+                  <span className="text-xs">添加</span>
                 </button>
               )}
               {favoriteEmotes.map((em) => (
@@ -200,7 +293,7 @@ export function StickerDrawer({
                   key={em.id}
                   type="button"
                   onClick={() => handleSendStickerItem(em)}
-                  className="aspect-square rounded-2xl p-1.5 flex items-center justify-center active:bg-[var(--dl-card)] active:scale-95 transition"
+                  className="aspect-square min-w-0 rounded-2xl p-1.5 flex items-center justify-center active:bg-[var(--dl-card)] active:scale-95 transition"
                 >
                   <img
                     src={resolveLibraryStickerSrc(em)}
@@ -220,27 +313,28 @@ export function StickerDrawer({
 
         {activeTab?.kind === "collection" && activeTab.collection && (
           <div>
-            <div className="flex items-center justify-between mb-2 px-1">
-              <span className="text-[12px] font-medium text-[var(--dl-text-muted)]">
-                {activeTab.collection.name} · {activeTab.collection.items?.length || 0} 枚
+            <div className="flex items-center justify-between gap-2 mb-2 px-1">
+              <span className="flex min-w-0 items-center gap-1 text-xs font-medium text-[var(--dl-text-muted)]">
+                <span className="min-w-0 truncate">{activeTab.collection.name}</span>
+                <span className="shrink-0">· {activeTab.collection.items?.length || 0} 枚</span>
               </span>
               {conversationId && (
                 <button
                   type="button"
                   onClick={() => void handleShareCollection(activeTab.collection!.id)}
-                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] flex items-center gap-1"
+                  className="flex h-11 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-accent"
                 >
                   <Share2 size={12} /> 分享到聊天
                 </button>
               )}
             </div>
-            <div className="grid grid-cols-5 gap-2">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(64px,1fr))] gap-2">
               {(activeTab.collection.items || []).map((em) => (
                 <button
                   key={em.id}
                   type="button"
                   onClick={() => handleSendStickerItem(em)}
-                  className="aspect-square rounded-2xl p-1.5 flex items-center justify-center active:bg-[var(--dl-card)] active:scale-95 transition"
+                  className="aspect-square min-w-0 rounded-2xl p-1.5 flex items-center justify-center active:bg-[var(--dl-card)] active:scale-95 transition"
                 >
                   <img
                     src={resolveLibraryStickerSrc(em)}
@@ -258,63 +352,30 @@ export function StickerDrawer({
           if (!pack) return null;
           if (pack.kind === "unicode") {
             return (
-              <div className="space-y-2">
-                {recentEmojis.length > 0 && (
-                  <div data-testid="recent-emojis-section">
-                    <div className="px-1 mb-1 text-[11px] font-medium text-[var(--dl-text-muted)]">
-                      最近使用
-                    </div>
-                    <div className="grid grid-cols-8 gap-1 pb-1.5 border-b border-[var(--dl-border)]/60">
-                      {recentEmojis.map((emoji) => (
-                        <button
-                          key={`recent_${emoji}`}
-                          type="button"
-                          onClick={() => handlePickUnicodeEmoji(emoji)}
-                          className="aspect-square rounded-xl text-[22px] flex items-center justify-center active:bg-[var(--dl-card)] active:scale-90 transition"
-                        >
-                          {emoji}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <div>
-                  {recentEmojis.length > 0 && (
-                    <div className="px-1 mb-1 text-[11px] font-medium text-[var(--dl-text-muted)]">
-                      全部表情
-                    </div>
-                  )}
-                  <div className="grid grid-cols-8 gap-1">
-                    {pack.items.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => handlePickUnicodeEmoji(item.value || item.token)}
-                        className="aspect-square rounded-xl text-[22px] flex items-center justify-center active:bg-[var(--dl-card)] active:scale-90 transition"
-                      >
-                        {item.value}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
+              <EmojiGrid
+                key={conversationId}
+                pack={pack}
+                loadRecent={conversationId ? loadRecentEmojis : () => privateRecent}
+                updateRecent={conversationId ? saveRecentEmojis : setPrivateRecent}
+                onInsert={onInsertToken}
+              />
             );
           }
           return (
-            <div className="grid grid-cols-5 gap-2">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(64px,1fr))] gap-2">
               {pack.items.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => onSendBuiltInSticker(item.token)}
-                  className="aspect-square rounded-2xl p-1.5 flex flex-col items-center justify-center gap-1 active:bg-[var(--dl-card)] active:scale-95 transition"
+                  className="min-h-[76px] min-w-0 rounded-2xl p-1 flex flex-col items-center justify-center gap-1 active:bg-[var(--dl-card)] active:scale-95 transition"
                 >
                   <img
                     src={resolveAssetUrl(item.src)}
                     alt={item.label}
                     className="w-11 h-11 object-contain"
                   />
-                  <span className="text-[10px] text-[var(--dl-text-muted)] truncate max-w-full">
+                  <span className="max-w-full truncate text-xs text-[var(--dl-text-muted)]">
                     {item.label}
                   </span>
                 </button>

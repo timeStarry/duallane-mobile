@@ -217,7 +217,7 @@ export function MemberProfileSheet() {
                   type="button"
                   disabled={savingRemark}
                   onClick={() => void handleSaveRemark()}
-                  className="h-9 px-3 rounded-xl bg-[var(--dl-accent)] text-white flex items-center justify-center"
+                  className="h-9 px-3 rounded-xl bg-[var(--dl-accent)] text-on-accent flex items-center justify-center"
                   aria-label="保存备注"
                 >
                   <Check size={16} />
@@ -259,7 +259,7 @@ export function MemberProfileSheet() {
               type="button"
               disabled={startingDM}
               onClick={() => void handleStartDM()}
-              className="w-full h-11 rounded-2xl bg-[var(--dl-accent)] text-white text-[14px] font-semibold flex items-center justify-center gap-2 active:opacity-85 disabled:opacity-60"
+              className="w-full h-11 rounded-2xl bg-[var(--dl-accent)] text-on-accent text-[14px] font-semibold flex items-center justify-center gap-2 active:opacity-85 disabled:opacity-60"
             >
               <MessageSquare size={16} />
               <span>{startingDM ? "打开中…" : "发消息"}</span>

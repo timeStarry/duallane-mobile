@@ -1,5 +1,4 @@
 import React from "react";
-import rawPacks from "./emote-packs.json";
 import { nativeBridge } from "@/native/bridge";
 import type { CustomEmoteDTO } from "@/shared/api";
 
@@ -22,21 +21,12 @@ export interface EmotePack {
   items: EmoteItem[];
 }
 
-interface RawEmoteItem {
-  id: string;
-  label: string;
-  kind: string;
-  token?: string;
-  value?: string;
-  src?: string;
+export interface BundledEmotePack extends Omit<EmotePack, "items"> {
+  imageSuffix?: string;
+  items: [id: string, label: string, payload?: string | null, token?: string | null, kind?: EmoteItem["kind"]][];
 }
 
-interface RawEmotePack {
-  id: string;
-  label: string;
-  defaultEnabled?: boolean;
-  items: RawEmoteItem[];
-}
+declare const __DUALLANE_EMOTE_PACKS__: BundledEmotePack[];
 
 export function resolveAssetUrl(pathOrUrl: string | undefined): string {
   if (!pathOrUrl) return "";
@@ -63,31 +53,24 @@ export function resolveAssetUrl(pathOrUrl: string | undefined): string {
   return `${origin}${normalized}`;
 }
 
-const rawPackList: RawEmotePack[] = Array.isArray(rawPacks)
-  ? (rawPacks as RawEmotePack[])
-  : [];
-
-export const emotePacks: EmotePack[] = rawPackList.map((pack) => {
-  const isUnicode = pack.id === "emoji" || pack.items?.[0]?.kind === "unicode";
-  return {
-    id: pack.id,
-    label: pack.label,
-    kind: isUnicode ? "unicode" : "image",
-    defaultEnabled: pack.defaultEnabled ?? true,
-    items: (pack.items || []).map((item) => ({
-      id: item.id,
-      label: item.label,
-      kind: item.kind === "unicode" ? "unicode" : "image",
-      value: item.value,
-      src: item.src,
+export function expandEmotePack(pack: BundledEmotePack): EmotePack {
+  const prefix = `/emotes/${pack.id}/`;
+  const items = pack.items.map(([id, label, payload, token, kind = pack.kind]) => {
+    if (payload == null && kind === "image" && pack.imageSuffix) payload = prefix + id + pack.imageSuffix;
+    if (!payload) throw new Error(`Missing emote payload in ${pack.id} / ${id}`);
+    return {
+      id, label, kind,
+      value: kind === "unicode" ? payload : undefined,
+      src: kind === "image" ? payload : undefined,
       packId: pack.id,
       packLabel: pack.label,
-      token:
-        item.token ||
-        (item.kind === "unicode" && item.value ? item.value : `[${pack.id}:${item.id}]`),
-    })),
-  };
-});
+      token: token ?? (kind === "unicode" ? payload : `[${pack.id}:${id}]`),
+    };
+  });
+  return { id: pack.id, label: pack.label, defaultEnabled: pack.defaultEnabled, kind: pack.kind, items };
+}
+
+export const emotePacks = __DUALLANE_EMOTE_PACKS__.map(expandEmotePack);
 
 export const visibleEmotePacks: EmotePack[] = emotePacks.filter((p) => p.id !== "feishu");
 

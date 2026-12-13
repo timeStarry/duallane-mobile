@@ -22,7 +22,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -30,30 +29,9 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
-data class NotificationContextSnapshot(
-    val currentUserId: String = "",
-    val currentUserDisplayName: String = "我",
-    val muteMap: Map<String, String> = emptyMap(),
-    val memberNames: Map<String, String> = emptyMap(),
-    val convTitles: Map<String, String> = emptyMap(),
-    val convKinds: Map<String, String> = emptyMap(),
-)
-
-private data class UnreadMessageLine(
-    val senderId: String,
-    val senderName: String,
-    val text: String,
-    val timestampMs: Long,
-)
-
-private data class BufferedWorkspaceEvent(
-    val seq: Long,
-    val rawFrame: String,
-)
-
 class RealtimeHub private constructor(private val appContext: Context) {
 
-    val tokenVault: TokenVault = TokenVault(appContext)
+    val tokenVault: TokenVault = TokenVault(appContext, ::notifySessionExpired)
     val networkGateway: NetworkGateway = NetworkGateway(appContext, tokenVault)
     val appUpdateManager: AppUpdateManager = AppUpdateManager(appContext, networkGateway)
     val ioExecutor: ExecutorService = Executors.newCachedThreadPool()
@@ -70,25 +48,25 @@ class RealtimeHub private constructor(private val appContext: Context) {
 
     private val workspaceLock = Any()
     private var workspaceSocket: WebSocket? = null
+    // Each capture is a distinct attempt. The replay state belongs to the login by value.
+    private var workspaceAttempt: NativeRequestSession? = null
+    private var replay = WorkspaceReplayState(null, 0L) {}
     private var workspaceConnecting: Boolean = false
     private var workspaceOpen: Boolean = false
-    private var workspaceHelloSent: Boolean = false
-    private var workspaceReady: Boolean = false
-    private var workspaceSyncRequired: Boolean = false
     private var workspaceExplicitlyStopped: Boolean = false
     private var workspaceUpgradeRequired: Boolean = false
-    private var reconnectAttempt: Int = 0
+    private val reconnectPolicy = WorkspaceReconnectPolicy()
     private var reconnectFuture: ScheduledFuture<*>? = null
-    private var activeJsSocketId: String? = null
-    private var lastKnownSeq: Long = tokenVault.getLastWorkspaceSeq()
-    private val eventRingBuffer = ArrayDeque<BufferedWorkspaceEvent>()
+    private val cursor get() = replay.cursor
+    private val lastKnownSeq: Long get() = cursor.value
+    private val workspaceHandshake = WorkspaceHandshake { seq, frame ->
+        workspaceSocket?.let { ws ->
+            if (ws.send(frame)) cursor.sentHello(seq) else ws.cancel()
+        }
+    }
 
     private val ephemeralSockets = ConcurrentHashMap<String, WebSocket>()
-    private val unreadLinesByConv = ConcurrentHashMap<String, ArrayDeque<UnreadMessageLine>>()
-
-    @Volatile
-    private var notificationContext: NotificationContextSnapshot =
-        parseNotificationContext(tokenVault.getNotificationContextJson())
+    private val pendingEphemeral = mutableMapOf<String, Any>()
 
     @Volatile
     var isUiForeground: Boolean = false
@@ -99,7 +77,59 @@ class RealtimeHub private constructor(private val appContext: Context) {
 
     init {
         ensureNotificationChannel()
+        withWorkspaceSession(checkCredentials = true) { current ->
+            if (current == null) clearWorkspaceNotificationsLocked()
+        }
         registerNetworkCallback()
+    }
+
+    // Always lock the hub before the vault. A concurrent token rotation must not split a
+    // session check from its cursor/context write or posting a notification.
+    private inline fun <T> withWorkspaceSession(
+        checkCredentials: Boolean = false,
+        action: (NativeRequestSession?) -> T,
+    ): T = synchronized(workspaceLock) {
+        synchronized(tokenVault) {
+            val current = if (checkCredentials && !tokenVault.isAuthenticated()) {
+                null
+            } else {
+                tokenVault.captureSession().takeIf { it.sessionId != null }
+            }
+            if (!replay.belongsTo(current)) replaceWorkspaceSessionLocked(current)
+            action(current)
+        }
+    }
+
+    private fun notifySessionExpired(ended: NativeRequestSession) {
+        // TokenVault calls this while locked. Acquire the hub lock only after
+        // dispatch so the hub -> vault lock order cannot be inverted.
+        ioExecutor.execute {
+            withWorkspaceSession { current ->
+                if (current != null || tokenVault.getApiOrigin() != ended.origin) return@withWorkspaceSession
+                val notice = JSONObject()
+                    .put("apiOrigin", ended.origin)
+                    .put("cacheSessionId", ended.sessionId)
+                uiEmitter?.invoke("", "session.expired", notice.toString())
+                PushKeepAliveService.stopService(appContext)
+            }
+        }
+    }
+
+    private fun replaceWorkspaceSessionLocked(current: NativeRequestSession?) {
+        closeWorkspaceSocketLocked("session_changed")
+        workspaceHandshake.subscriber = null
+        workspaceUpgradeRequired = false
+        reconnectPolicy.reset()
+        if (current == null || !replay.belongsTo(null)) clearWorkspaceNotificationsLocked()
+        replay = if (current == null) {
+            WorkspaceReplayState(null, 0L) {}
+        } else {
+            // Login/expiry clears the old preference keys in TokenVault. Never write
+            // the previous cursor (even zero) into the next login's preferences.
+            WorkspaceReplayState(current, tokenVault.getLastWorkspaceSeq(), tokenVault::setLastWorkspaceSeq).also {
+                it.acceptContext(current, parseNotificationContext(tokenVault.getNotificationContextJson()))
+            }
+        }
     }
 
     fun attachUiBridge(emitter: (socketId: String, eventType: String, payload: String) -> Unit) {
@@ -113,63 +143,82 @@ class RealtimeHub private constructor(private val appContext: Context) {
         uiEmitter = null
         isUiForeground = false
         closeEphemeralSockets()
-        synchronized(workspaceLock) {
-            activeJsSocketId = null
-            if (!tokenVault.isAuthenticated() || !tokenVault.isKeepAliveEnabled()) {
+        withWorkspaceSession(checkCredentials = true) { current ->
+            workspaceHandshake.subscriber = null
+            if (current == null || !tokenVault.isKeepAliveEnabled()) {
                 closeWorkspaceSocketLocked("ui_destroyed")
             }
         }
     }
 
     fun setUiForegroundState(foreground: Boolean) {
-        isUiForeground = foreground
-        if (foreground && tokenVault.isAuthenticated()) {
-            ensureWorkspaceConnected()
+        synchronized(workspaceLock) {
+            if (isUiForeground == foreground) return
+            isUiForeground = foreground
+            if (foreground) {
+                reconnectFuture?.cancel(false)
+                reconnectFuture = null
+                reconnectPolicy.reset()
+                return
+            }
         }
+        // The WebView may have exhausted its retries before leaving the foreground.
+        scheduleWorkspaceReconnect(immediate = true)
     }
 
     fun syncNotificationContext(rawJson: String) {
+        val captured = tokenVault.captureSession()
         val parsed = parseNotificationContext(rawJson)
-        notificationContext = parsed
-        tokenVault.setNotificationContextJson(rawJson)
+        withWorkspaceSession { current ->
+            if (current == captured && replay.acceptContext(captured, parsed)) {
+                tokenVault.setNotificationContextJson(rawJson)
+            }
+        }
     }
 
     fun clearConversationNotification(convId: String) {
         val clean = convId.trim()
         if (clean.isEmpty()) return
-        unreadLinesByConv.remove(clean)
-        runCatching {
-            NotificationManagerCompat.from(appContext).cancel(notificationIdForConv(clean))
-        }
-    }
-
-    fun clearAllNotifications() {
-        unreadLinesByConv.clear()
-        runCatching {
-            NotificationManagerCompat.from(appContext).cancelAll()
-        }
-    }
-
-    fun ensureWorkspaceConnected() {
         synchronized(workspaceLock) {
-            if (workspaceUpgradeRequired) return
-            if (!tokenVault.isAuthenticated()) return
+            replay.unreadLines.remove(clean)
+            runCatching { NotificationManagerCompat.from(appContext).cancel(notificationIdForConv(clean)) }
+        }
+    }
+
+    private fun clearWorkspaceNotificationsLocked() {
+        // Include notifications left by a previous process, without cancelling the keep-alive service.
+        val manager = appContext.getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            for (item in manager.activeNotifications) {
+                if (item.notification.channelId == CHANNEL_MESSAGES) manager.cancel(item.tag, item.id)
+            }
+        }
+        for (convId in replay.unreadLines.keys) runCatching { manager.cancel(notificationIdForConv(convId)) }
+    }
+
+    fun ensureWorkspaceConnected() = connectWorkspaceIfNeeded(requester = null)
+
+    private fun connectWorkspaceIfNeeded(requester: String?) {
+        val session = withWorkspaceSession(checkCredentials = true) { current ->
+            if (workspaceUpgradeRequired || current == null) return
+            if (!reconnectPolicy.mayDial(isUiForeground, tokenVault.isKeepAliveEnabled(), requester, workspaceHandshake.subscriber)) return
             workspaceExplicitlyStopped = false
             if (workspaceOpen || workspaceConnecting) return
             reconnectFuture?.cancel(false)
             reconnectFuture = null
             workspaceConnecting = true
+            workspaceAttempt = current
+            current
         }
-        ioExecutor.execute {
-            openWorkspaceSocketInternal()
-        }
+        ioExecutor.execute { openWorkspaceSocketInternal(session) }
     }
 
     fun connect(socketId: String, path: String, authenticated: Boolean) {
         if (isWorkspacePath(path, authenticated)) {
             var alreadyOpen = false
-            synchronized(workspaceLock) {
-                activeJsSocketId = socketId
+            withWorkspaceSession { current ->
+                if (current == null) return
+                workspaceHandshake.subscriber = socketId
                 workspaceExplicitlyStopped = false
                 workspaceUpgradeRequired = false
                 alreadyOpen = workspaceOpen && workspaceSocket != null
@@ -178,7 +227,7 @@ class RealtimeHub private constructor(private val appContext: Context) {
                 uiEmitter?.invoke(socketId, "open", "")
                 return
             }
-            ensureWorkspaceConnected()
+            connectWorkspaceIfNeeded(socketId)
             return
         }
         connectEphemeral(socketId, path, authenticated)
@@ -186,10 +235,12 @@ class RealtimeHub private constructor(private val appContext: Context) {
 
     fun send(socketId: String, data: String) {
         val handledAsWorkspace = synchronized(workspaceLock) {
-            if (socketId != activeJsSocketId) {
+            if (socketId != workspaceHandshake.subscriber) {
                 false
             } else {
-                handleWorkspaceClientSendLocked(socketId, data)
+                withWorkspaceSession { current ->
+                    if (current != null && socketId == workspaceHandshake.subscriber) handleWorkspaceClientSendLocked(socketId, data)
+                }
                 true
             }
         }
@@ -201,9 +252,11 @@ class RealtimeHub private constructor(private val appContext: Context) {
     fun close(socketId: String) {
         var toCloseWs: WebSocket? = null
         synchronized(workspaceLock) {
-            if (socketId == activeJsSocketId) {
-                activeJsSocketId = null
-                val keepBackground = tokenVault.isAuthenticated() && tokenVault.isKeepAliveEnabled()
+            if (socketId == workspaceHandshake.subscriber) {
+                workspaceHandshake.subscriber = null
+                val keepBackground = withWorkspaceSession(checkCredentials = true) { current ->
+                    current != null && tokenVault.isKeepAliveEnabled()
+                }
                 if (isUiForeground || !keepBackground) {
                     toCloseWs = detachWorkspaceSocketLocked()
                 }
@@ -211,36 +264,29 @@ class RealtimeHub private constructor(private val appContext: Context) {
                 return
             }
         }
-        val eph = ephemeralSockets.remove(socketId) ?: return
+        val eph = synchronized(ephemeralSockets) {
+            pendingEphemeral.remove(socketId)
+            ephemeralSockets.remove(socketId)
+        } ?: return
         runCatching { eph.close(1000, "client_closed") }
     }
 
     fun shutdownForLogoutOrOriginChange() {
         closeEphemeralSockets()
-        var ws: WebSocket?
-        synchronized(workspaceLock) {
+        withWorkspaceSession {
             workspaceExplicitlyStopped = true
-            reconnectAttempt = 0
-            reconnectFuture?.cancel(false)
-            reconnectFuture = null
-            activeJsSocketId = null
-            eventRingBuffer.clear()
-            lastKnownSeq = 0L
-            ws = detachWorkspaceSocketLocked()
+            cursor.reset()
+            replaceWorkspaceSessionLocked(null)
         }
-        ws?.let { runCatching { it.close(1000, "logout") } }
-        notificationContext = NotificationContextSnapshot()
-        clearAllNotifications()
         PushKeepAliveService.stopService(appContext)
     }
 
     private fun closeEphemeralSockets() {
-        val keys = ephemeralSockets.keys.toList()
-        for (k in keys) {
-            ephemeralSockets.remove(k)?.let { ws ->
-                runCatching { ws.close(1000, "ui_closed") }
-            }
+        val sockets = synchronized(ephemeralSockets) {
+            pendingEphemeral.clear()
+            ephemeralSockets.values.toList().also { ephemeralSockets.clear() }
         }
+        for (ws in sockets) runCatching { ws.close(1000, "ui_closed") }
     }
 
     private fun closeWorkspaceSocketLocked(reason: String) {
@@ -253,11 +299,11 @@ class RealtimeHub private constructor(private val appContext: Context) {
     private fun detachWorkspaceSocketLocked(): WebSocket? {
         val ws = workspaceSocket
         workspaceSocket = null
+        workspaceAttempt = null
         workspaceConnecting = false
         workspaceOpen = false
-        workspaceHelloSent = false
-        workspaceReady = false
-        workspaceSyncRequired = false
+        workspaceHandshake.disconnected()
+        cursor.disconnected()
         return ws
     }
 
@@ -269,102 +315,39 @@ class RealtimeHub private constructor(private val appContext: Context) {
         if (trimmed.startsWith("{")) {
             val json = runCatching { JSONObject(trimmed) }.getOrNull()
             if (json?.optString("type") == "hello") {
-                val clientSeq = json.optLong("lastSeq", 0L)
-                if (clientSeq > lastKnownSeq) {
-                    lastKnownSeq = clientSeq
-                    tokenVault.setLastWorkspaceSeq(lastKnownSeq)
-                }
-                if (!workspaceHelloSent) {
-                    workspaceHelloSent = true
-                    ws.send(data)
-                    return
-                }
-                if (workspaceReady) {
-                    val emitter = uiEmitter ?: return
-                    if (workspaceSyncRequired) {
-                        val syncMsg = JSONObject()
-                            .put("type", "sync.required")
-                            .put("currentSeq", lastKnownSeq)
-                            .toString()
-                        emitter(socketId, "message", syncMsg)
-                        return
-                    }
-                    if (lastKnownSeq <= clientSeq) {
-                        val readyMsg = JSONObject()
-                            .put("type", "ready")
-                            .put("currentSeq", lastKnownSeq)
-                            .toString()
-                        emitter(socketId, "message", readyMsg)
-                        return
-                    }
-                    val oldestBufferedSeq = eventRingBuffer.peekFirst()?.seq
-                    val canReplayWithoutGap =
-                        oldestBufferedSeq != null && oldestBufferedSeq <= clientSeq + 1L
-                    if (!canReplayWithoutGap) {
-                        val syncMsg = JSONObject()
-                            .put("type", "sync.required")
-                            .put("currentSeq", lastKnownSeq)
-                            .toString()
-                        emitter(socketId, "message", syncMsg)
-                        return
-                    }
-                    val missed = eventRingBuffer.filter { it.seq > clientSeq }
-                    val readyMsg = JSONObject()
-                        .put("type", "ready")
-                        .put("currentSeq", lastKnownSeq)
-                        .toString()
-                    emitter(socketId, "message", readyMsg)
-                    for (item in missed) {
-                        emitter(socketId, "message", item.rawFrame)
-                    }
-                    return
-                }
-                // Socket sent hello earlier (e.g. background resume) and is awaiting server "ready".
-                // Schedule a 1.8s stale-socket check in case NAT dropped the idle TCP connection.
-                val expectedWs = ws
-                reconnectScheduler.schedule({
-                    var staleWs: WebSocket? = null
-                    synchronized(workspaceLock) {
-                        if (workspaceSocket === expectedWs && workspaceOpen && !workspaceReady) {
-                            staleWs = detachWorkspaceSocketLocked()
-                        }
-                    }
-                    if (staleWs != null) {
-                        runCatching { staleWs!!.cancel() }
-                        ensureWorkspaceConnected()
-                    }
-                }, 1800L, TimeUnit.MILLISECONDS)
+                workspaceHandshake.hello(socketId, json.optLong("lastSeq", 0L), data)
                 return
             }
         }
         ws.send(data)
     }
 
-    private fun openWorkspaceSocketInternal() {
+    private fun sendNativeHelloLocked() {
+        val seq = lastKnownSeq
+        val frame = JSONObject()
+            .put("type", "hello")
+            .put("version", 1)
+            .put("lastSeq", seq)
+            .toString()
+        workspaceHandshake.hello(null, seq, frame)
+    }
+
+    private fun openWorkspaceSocketInternal(session: NativeRequestSession) {
         try {
-            if (!tokenVault.isAuthenticated()) {
-                synchronized(workspaceLock) {
-                    workspaceConnecting = false
-                }
-                PushKeepAliveService.stopService(appContext)
-                return
-            }
-
-            val token = networkGateway.getValidAccessToken(false)
+            val token = networkGateway.getValidAccessToken(false, session)
             if (token.isNullOrBlank()) {
-                val stillAuthed = tokenVault.isAuthenticated()
-                synchronized(workspaceLock) {
-                    workspaceConnecting = false
-                }
-                if (!stillAuthed) {
-                    PushKeepAliveService.stopService(appContext)
-                } else {
-                    scheduleWorkspaceReconnect(immediate = false)
+                withWorkspaceSession(checkCredentials = true) { current ->
+                    if (current == null) {
+                        PushKeepAliveService.stopService(appContext)
+                    } else if (workspaceAttempt === session) {
+                        detachWorkspaceSocketLocked()
+                        scheduleWorkspaceReconnect(immediate = false)
+                    }
                 }
                 return
             }
 
-            val origin = tokenVault.getApiOrigin()
+            val origin = session.origin
             val wsOrigin = toWsOrigin(origin)
             val request = Request.Builder()
                 .url("$wsOrigin/ws/workspace")
@@ -373,120 +356,58 @@ class RealtimeHub private constructor(private val appContext: Context) {
                 .header("X-DualLane-Native-Version-Code", tokenVault.bundledConfig.versionCode.toString())
                 .build()
 
-            val newWs = wsClient.newWebSocket(request, object : WebSocketListener() {
+            val listener = object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    var jsSid: String? = null
-                    var sendImmediateNativeHello = false
-                    var helloSeq = 0L
-
-                    synchronized(workspaceLock) {
-                        if (workspaceExplicitlyStopped) {
-                            workspaceConnecting = false
+                    val jsSid = withWorkspaceSession {
+                        if (workspaceExplicitlyStopped || workspaceAttempt !== session || workspaceSocket !== webSocket) {
                             runCatching { webSocket.close(1000, "stopped") }
                             return
                         }
-                        workspaceSocket = webSocket
                         workspaceConnecting = false
                         workspaceOpen = true
-                        workspaceHelloSent = false
-                        workspaceReady = false
-                        workspaceSyncRequired = false
-                        reconnectAttempt = 0
+                        reconnectPolicy.reset()
                         reconnectFuture?.cancel(false)
                         reconnectFuture = null
-                        jsSid = activeJsSocketId
-                        helloSeq = lastKnownSeq
-                        if (!isUiForeground || uiEmitter == null || jsSid == null) {
-                            workspaceHelloSent = true
-                            sendImmediateNativeHello = true
-                        }
-                    }
-
-                    if (sendImmediateNativeHello) {
-                        val hello = JSONObject()
-                            .put("type", "hello")
-                            .put("version", 1)
-                            .put("lastSeq", helloSeq)
-                            .toString()
-                        webSocket.send(hello)
-                    }
-
-                    if (jsSid != null) {
-                        uiEmitter?.invoke(jsSid!!, "open", "")
-                        if (!sendImmediateNativeHello) {
+                        val subscriber = workspaceHandshake.subscriber
+                        if (uiEmitter == null || subscriber == null || (!isUiForeground && !cursor.syncRequired)) {
+                            sendNativeHelloLocked()
+                        } else {
+                            // A suspended WebView may never answer open. A late UI hello
+                            // still receives its own server replay on the same socket.
                             reconnectScheduler.schedule({
-                                var fallbackSeq: Long? = null
-                                synchronized(workspaceLock) {
-                                    if (workspaceSocket === webSocket && workspaceOpen && !workspaceHelloSent) {
-                                        workspaceHelloSent = true
-                                        fallbackSeq = lastKnownSeq
+                                withWorkspaceSession {
+                                    if (workspaceSocket === webSocket && workspaceOpen && !workspaceHandshake.started) {
+                                        sendNativeHelloLocked()
                                     }
-                                }
-                                fallbackSeq?.let { seq ->
-                                    val hello = JSONObject()
-                                        .put("type", "hello")
-                                        .put("version", 1)
-                                        .put("lastSeq", seq)
-                                        .toString()
-                                    webSocket.send(hello)
                                 }
                             }, 600L, TimeUnit.MILLISECONDS)
                         }
+                        subscriber
                     }
+                    if (jsSid != null) uiEmitter?.invoke(jsSid, "open", "")
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    var jsSid: String?
-                    synchronized(workspaceLock) {
-                        if (webSocket !== workspaceSocket) return
-                        jsSid = activeJsSocketId
-                    }
-
-                    val frame = runCatching { JSONObject(text) }.getOrNull()
-                    val frameType = frame?.optString("type").orEmpty()
-
-                    if (frameType == "ready") {
-                        val seq = frame?.optLong("currentSeq", 0L) ?: 0L
-                        synchronized(workspaceLock) {
-                            workspaceReady = true
-                            workspaceSyncRequired = false
-                            if (seq > lastKnownSeq) {
-                                lastKnownSeq = seq
-                                tokenVault.setLastWorkspaceSeq(seq)
+                    val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
+                    withWorkspaceSession {
+                        if (webSocket !== workspaceSocket || workspaceAttempt !== session) return
+                        val type = frame.optString("type")
+                        when (type) {
+                            "ready" -> {
+                                val restored = replay.ready(
+                                    frame.optLong("currentSeq", -1L), frame.optLong("replayCount", -1L),
+                                )
+                                if (restored) clearWorkspaceNotificationsLocked()
                             }
-                        }
-                    } else if (frameType == "sync.required") {
-                        val seq = frame?.optLong("currentSeq", 0L) ?: 0L
-                        synchronized(workspaceLock) {
-                            workspaceReady = true
-                            workspaceSyncRequired = true
-                            if (seq > lastKnownSeq) {
-                                lastKnownSeq = seq
-                                tokenVault.setLastWorkspaceSeq(seq)
+                            "sync.required" -> cursor.requireSync()
+                            "event" -> {
+                                val seq = frame.optJSONObject("event")?.optLong("seq", 0L) ?: 0L
+                                handleNotificationSideEffects(frame, session, replay.record(seq))
                             }
+                            else -> handleNotificationSideEffects(frame, session, !cursor.syncRequired)
                         }
-                    } else if (frameType == "event") {
-                        val evObj = frame?.optJSONObject("event")
-                        val seq = evObj?.optLong("seq", 0L) ?: 0L
-                        synchronized(workspaceLock) {
-                            if (seq > 0L) {
-                                if (eventRingBuffer.size >= MAX_BUFFERED_EVENTS) {
-                                    eventRingBuffer.removeFirst()
-                                }
-                                eventRingBuffer.addLast(BufferedWorkspaceEvent(seq, text))
-                                if (seq > lastKnownSeq) {
-                                    lastKnownSeq = seq
-                                    tokenVault.setLastWorkspaceSeq(seq)
-                                }
-                            }
-                        }
+                        workspaceHandshake.recipient(type)?.let { uiEmitter?.invoke(it, "message", text) }
                     }
-
-                    if (jsSid != null) {
-                        uiEmitter?.invoke(jsSid!!, "message", text)
-                    }
-
-                    handleNotificationSideEffects(frame)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -495,6 +416,8 @@ class RealtimeHub private constructor(private val appContext: Context) {
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     handleWorkspaceDisconnect(
+                        session = session,
+                        rejectedToken = token,
                         webSocket = webSocket,
                         reason = reason.ifBlank { "closed" },
                         errorMsg = null,
@@ -504,31 +427,28 @@ class RealtimeHub private constructor(private val appContext: Context) {
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     handleWorkspaceDisconnect(
+                        session = session,
+                        rejectedToken = token,
                         webSocket = webSocket,
                         reason = "failure",
                         errorMsg = t.message ?: "socket_failure",
                         httpCode = response?.code,
                     )
                 }
-            })
-
-            var previousWs: WebSocket? = null
-            synchronized(workspaceLock) {
-                if (workspaceExplicitlyStopped) {
-                    workspaceConnecting = false
-                    previousWs = newWs
-                } else {
-                    previousWs = workspaceSocket?.takeIf { it !== newWs }
-                    workspaceSocket = newWs
-                }
             }
-            previousWs?.cancel()
+
+            withWorkspaceSession {
+                if (workspaceExplicitlyStopped || workspaceAttempt !== session) return
+                // Register before any OkHttp callback can observe the socket.
+                workspaceSocket = wsClient.newWebSocket(request, listener)
+            }
         } catch (err: Throwable) {
-            var jsSid: String?
-            synchronized(workspaceLock) {
-                workspaceConnecting = false
-                jsSid = activeJsSocketId
-                activeJsSocketId = null
+            var jsSid: String? = null
+            withWorkspaceSession {
+                if (workspaceAttempt !== session) return
+                detachWorkspaceSocketLocked()
+                jsSid = workspaceHandshake.subscriber
+                workspaceHandshake.subscriber = null
             }
             if (jsSid != null) {
                 uiEmitter?.invoke(jsSid!!, "error", err.message ?: "connect_failed")
@@ -539,34 +459,31 @@ class RealtimeHub private constructor(private val appContext: Context) {
     }
 
     private fun handleWorkspaceDisconnect(
+        session: NativeRequestSession,
+        rejectedToken: String,
         webSocket: WebSocket,
         reason: String,
         errorMsg: String?,
         httpCode: Int?,
     ) {
         var jsSid: String? = null
-        var shouldReconnect = false
-
-        synchronized(workspaceLock) {
-            if (webSocket !== workspaceSocket) return
-            workspaceSocket = null
-            workspaceConnecting = false
-            workspaceOpen = false
-            workspaceHelloSent = false
-            workspaceReady = false
-            jsSid = activeJsSocketId
-            activeJsSocketId = null
-            shouldReconnect =
-                httpCode != 426 &&
-                !workspaceExplicitlyStopped &&
-                    tokenVault.isAuthenticated() &&
-                    (isUiForeground || tokenVault.isKeepAliveEnabled())
+        withWorkspaceSession(checkCredentials = true) {
+            if (webSocket !== workspaceSocket || workspaceAttempt !== session) return
+            detachWorkspaceSocketLocked()
+            jsSid = workspaceHandshake.subscriber
+            workspaceHandshake.subscriber = null
             if (httpCode == 426) workspaceUpgradeRequired = true
         }
 
         if (httpCode == 401) {
             ioExecutor.execute {
-                networkGateway.getValidAccessToken(true)
+                try {
+                    networkGateway.getValidAccessToken(true, session, rejectedToken)
+                } finally {
+                    withWorkspaceSession { current ->
+                        if (current == null) PushKeepAliveService.stopService(appContext)
+                    }
+                }
             }
         }
 
@@ -579,26 +496,17 @@ class RealtimeHub private constructor(private val appContext: Context) {
             uiEmitter?.invoke(jsSid!!, "close", reason)
         }
 
-        if (shouldReconnect) {
-            scheduleWorkspaceReconnect(immediate = false)
-        }
+        scheduleWorkspaceReconnect(immediate = false)
     }
 
     private fun scheduleWorkspaceReconnect(immediate: Boolean) {
-        synchronized(workspaceLock) {
-            if (workspaceExplicitlyStopped || workspaceUpgradeRequired || !tokenVault.isAuthenticated()) return
-            if (!isUiForeground && !tokenVault.isKeepAliveEnabled()) return
+        withWorkspaceSession(checkCredentials = true) { current ->
+            if (workspaceExplicitlyStopped || workspaceUpgradeRequired || current == null) return
             if (workspaceOpen || workspaceConnecting) return
-
+            val delayMs = reconnectPolicy.backgroundDelayMs(
+                isUiForeground, tokenVault.isKeepAliveEnabled(), immediate
+            ) ?: return
             reconnectFuture?.cancel(false)
-            val delayMs = if (immediate) {
-                reconnectAttempt = 0
-                0L
-            } else {
-                val step = BACKOFF_STEPS_MS[reconnectAttempt.coerceAtMost(BACKOFF_STEPS_MS.lastIndex)]
-                reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(BACKOFF_STEPS_MS.lastIndex)
-                step
-            }
             reconnectFuture = reconnectScheduler.schedule(
                 { ensureWorkspaceConnected() },
                 delayMs,
@@ -613,9 +521,7 @@ class RealtimeHub private constructor(private val appContext: Context) {
                 ?: return
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (tokenVault.isAuthenticated() && (isUiForeground || tokenVault.isKeepAliveEnabled())) {
-                        scheduleWorkspaceReconnect(immediate = true)
-                    }
+                    scheduleWorkspaceReconnect(immediate = true)
                 }
 
                 override fun onLost(network: Network) {
@@ -626,25 +532,33 @@ class RealtimeHub private constructor(private val appContext: Context) {
     }
 
     private fun connectEphemeral(socketId: String, path: String, authenticated: Boolean) {
+        val session = tokenVault.captureSession()
+        val attempt = Any()
+        synchronized(ephemeralSockets) {
+            pendingEphemeral[socketId] = attempt
+            ephemeralSockets.remove(socketId)?.cancel()
+        }
+        fun current() = if (authenticated) tokenVault.isCurrentSession(session) else tokenVault.getApiOrigin() == session.origin
         ioExecutor.execute {
             try {
-                val token = if (authenticated) networkGateway.getValidAccessToken(false) else null
-                val origin = tokenVault.getApiOrigin()
-                val wsOrigin = toWsOrigin(origin)
+                val token = if (authenticated) networkGateway.getValidAccessToken(false, session) else null
+                if (authenticated && token.isNullOrBlank()) throw IllegalStateException("unauthenticated")
                 val reqBuilder = Request.Builder()
-                    .url("$wsOrigin$path")
-                    .header("Origin", origin)
-                if (!token.isNullOrBlank()) {
-                    reqBuilder.header("Authorization", "Bearer $token")
-                }
+                    .url(toWsOrigin(session.origin) + path)
+                    .header("Origin", session.origin)
+                if (!token.isNullOrBlank()) reqBuilder.header("Authorization", "Bearer $token")
 
-                val ws = wsClient.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
+                val listener = object : WebSocketListener() {
+                    private fun owns(socket: WebSocket) = synchronized(ephemeralSockets) {
+                        ephemeralSockets[socketId] === socket && current()
+                    }
+
                     override fun onOpen(webSocket: WebSocket, response: Response) {
-                        uiEmitter?.invoke(socketId, "open", "")
+                        if (owns(webSocket)) uiEmitter?.invoke(socketId, "open", "") else webSocket.cancel()
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
-                        uiEmitter?.invoke(socketId, "message", text)
+                        if (owns(webSocket)) uiEmitter?.invoke(socketId, "message", text)
                     }
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -652,51 +566,86 @@ class RealtimeHub private constructor(private val appContext: Context) {
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        ephemeralSockets.remove(socketId, webSocket)
+                        if (!synchronized(ephemeralSockets) { ephemeralSockets.remove(socketId, webSocket) }) return
                         uiEmitter?.invoke(socketId, "close", reason)
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        ephemeralSockets.remove(socketId, webSocket)
+                        if (!synchronized(ephemeralSockets) { ephemeralSockets.remove(socketId, webSocket) }) return
                         if (authenticated && response?.code == 401) {
-                            networkGateway.getValidAccessToken(true)
+                            networkGateway.getValidAccessToken(true, session, token)
                         }
-                        uiEmitter?.invoke(socketId, "error", t.message ?: "socket_failure")
+                        uiEmitter?.invoke(socketId, "error", "socket_failure")
                         uiEmitter?.invoke(socketId, "close", "failure")
                     }
-                })
-                ephemeralSockets.put(socketId, ws)?.cancel()
-            } catch (err: Throwable) {
-                uiEmitter?.invoke(socketId, "error", err.message ?: "connect_failed")
+                }
+                synchronized(ephemeralSockets) {
+                    if (pendingEphemeral[socketId] !== attempt) return@execute
+                    if (!current()) throw IllegalStateException("session_changed")
+                    ephemeralSockets[socketId] = wsClient.newWebSocket(reqBuilder.build(), listener)
+                    pendingEphemeral.remove(socketId)
+                }
+            } catch (_: Throwable) {
+                if (!synchronized(ephemeralSockets) { pendingEphemeral.remove(socketId, attempt) }) return@execute
+                uiEmitter?.invoke(socketId, "error", "connect_failed")
                 uiEmitter?.invoke(socketId, "close", "connect_failed")
             }
         }
     }
 
-    private fun handleNotificationSideEffects(frame: JSONObject?) {
-        if (frame == null) return
+    private fun handleNotificationSideEffects(frame: JSONObject, session: NativeRequestSession, fresh: Boolean) {
         val topType = frame.optString("type")
-        val eventObj = if (topType == "event") frame.optJSONObject("event") else frame
-        val evType = eventObj?.optString("type").orEmpty()
+        val eventObj = (if (topType == "event") frame.optJSONObject("event") else frame) ?: return
+        val evType = eventObj.optString("type")
         if (evType.isBlank()) return
 
-        val payload = eventObj?.optJSONObject("payload")
-            ?: eventObj?.optJSONObject("data")
+        val payload = eventObj.optJSONObject("payload")
+            ?: eventObj.optJSONObject("data")
             ?: eventObj
-            ?: return
 
-        val ctx = notificationContext
+        val ctx = replay.context
+        val convId = workspaceString(payload.opt("conversationId"))
+            .ifBlank { workspaceString(eventObj.opt("conversationId")) }
+        val userId = workspaceString(payload.opt("userId"))
+
+        // Replayed creations are projected again by the server and may now be withdrawn.
+        // Invalidate even if the sequence was already seen, the UI is visible, or alerts are muted.
+        val message = payload.optJSONObject("message")
+        val invalidated = invalidatesNotification(
+            evType, message?.opt("recalledAt"), message?.opt("deletedAt"),
+            message?.optBoolean("hiddenByCurrentUser", false) == true,
+        )
+        if (invalidated) {
+            val conversationId = workspaceString(message?.opt("conversationId")).ifBlank { convId }
+            val messageId = workspaceString(message?.opt("id"))
+                .ifBlank { workspaceString(payload.opt("messageId")) }
+                .ifBlank {
+                    val targetType = workspaceString(eventObj.opt("targetType"))
+                    if (targetType.isBlank() || targetType == "message") workspaceString(eventObj.opt("targetId")) else ""
+                }
+            if (replay.invalidateNotification(session, conversationId, messageId)) {
+                refreshConversationNotification(conversationId, ctx)
+            }
+            return
+        }
+        if (!fresh) return
+
+        if (evType == "conversation.member_removed" || evType == "conversation.member_added") {
+            // "self" identifies a voluntary departure, not necessarily the current viewer.
+            val memberId = userId.ifBlank {
+                if (eventObj.optString("targetType") == "user") workspaceString(eventObj.opt("targetId")) else ""
+            }
+            val removed = evType == "conversation.member_removed"
+            if (replay.changeMembership(convId, memberId, removed) && removed) {
+                clearConversationNotification(convId)
+            }
+            return
+        }
 
         if (evType == "conversation.read") {
-            val readerId = payload.optString("userId").ifBlank { eventObj.optString("actorId") }
-            val convId = payload.optString("conversationId").ifBlank { eventObj.optString("conversationId") }
+            val readerId = userId.ifBlank { workspaceString(eventObj.opt("actorId")) }
             val remainingUnread = if (payload.has("unreadCount")) payload.optInt("unreadCount", 0) else 0
-            if (
-                convId.isNotBlank() &&
-                ctx.currentUserId.isNotBlank() &&
-                readerId == ctx.currentUserId &&
-                remainingUnread <= 0
-            ) {
+            if (replay.markRead(convId, readerId, payload.optLong("lastReadSeq", 0L)) && remainingUnread <= 0) {
                 clearConversationNotification(convId)
             }
             return
@@ -721,63 +670,106 @@ class RealtimeHub private constructor(private val appContext: Context) {
         }
 
         runCatching {
-            val msg = payload.optJSONObject("message") ?: payload
-            val convId = msg.optString("conversationId")
-                .ifBlank { payload.optString("conversationId") }
-                .ifBlank { eventObj.optString("conversationId") }
-                .trim()
+            val msg = payload.optJSONObject("message") ?: return
+            val conversation = payload.optJSONObject("conversation")
+            val convId = workspaceString(msg.opt("conversationId"))
+                .ifBlank { workspaceString(payload.opt("conversationId")) }
+                .ifBlank { workspaceString(eventObj.opt("conversationId")) }
             if (convId.isEmpty()) return
 
-            val kind = msg.optString("kind", "user").trim()
-            if (kind == "system") return
-            if (msg.optString("recalledAt").isNotBlank()) return
-
+            val kind = workspaceString(msg.opt("kind")).ifBlank { "user" }
             val authorObj = msg.optJSONObject("author")
             val senderObj = msg.optJSONObject("sender")
-            val senderId = msg.optString("authorId")
-                .ifBlank { msg.optString("senderId") }
-                .ifBlank { authorObj?.optString("id").orEmpty() }
-                .ifBlank { senderObj?.optString("id").orEmpty() }
-                .trim()
-
-            // Never notify on the current user's own messages sent from PC Web or another device
-            if (ctx.currentUserId.isNotEmpty() && senderId == ctx.currentUserId) {
-                return
-            }
+            val senderId = workspaceString(msg.opt("authorId"))
+                .ifBlank { workspaceString(msg.opt("senderId")) }
+                .ifBlank { workspaceString(authorObj?.opt("id")) }
+                .ifBlank { workspaceString(senderObj?.opt("id")) }
+            val projection = WorkspaceNotificationMessage(
+                id = workspaceString(msg.opt("id")),
+                senderId = senderId,
+                kind = kind,
+                creationSeq = msg.optLong("creationSeq", eventObj.optLong("seq", 0L)),
+                lastReadSeq = conversation?.optLong("lastReadSeq", 0L) ?: 0L,
+                lastReadMessageId = workspaceString(conversation?.opt("lastReadMessageId")),
+                unreadCount = conversation?.optInt("unreadCount", -1) ?: -1,
+                hidden = msg.optBoolean("hiddenByCurrentUser", false),
+                recalledAt = msg.opt("recalledAt"),
+                deletedAt = msg.opt("deletedAt"),
+                topicId = workspaceString(msg.opt("topicId")).ifBlank { workspaceString(payload.opt("topicId")) },
+                threadRootId = workspaceString(msg.opt("threadRootId")),
+                alsoSendToChannel = msg.opt("alsoSendToChannel") as? Boolean,
+            )
+            if (!replay.shouldNotify(convId, projection)) return
 
             val contentObj = msg.optJSONObject("content")
             val blocksArr = contentObj?.optJSONArray("blocks") ?: msg.optJSONArray("blocks")
-            val rawText = msg.optString("plainText")
-                .ifBlank { msg.optString("text") }
-                .ifBlank { contentObj?.optString("plainText").orEmpty() }
-                .trim()
+            val rawText = workspaceString(msg.opt("plainText"))
+                .ifBlank { workspaceString(msg.opt("text")) }
+                .ifBlank { workspaceString(contentObj?.opt("plainText")) }
 
             // Respect per-conversation mute level ("all" | "mentions" | "muted")
-            val level = ctx.muteMap[convId] ?: "all"
+            val level = workspaceString(conversation?.opt("notificationLevel"))
+                .ifBlank { ctx.muteMap[convId] ?: "all" }
             if (level == "muted") {
                 return
             }
-            if (level == "mentions" && !messageMentionsMeOrAll(rawText, blocksArr, ctx)) {
-                return
+            if (level == "mentions") {
+                val conversationType = workspaceString(conversation?.opt("type"))
+                    .ifBlank { ctx.convKinds[convId].orEmpty() }
+                val mentioned = matchesWorkspaceNotificationMention(
+                    viewerId = ctx.currentUserId,
+                    allowBroadcast = conversationType.isEmpty() || conversationType == "group",
+                    plainText = rawText,
+                    blockCount = blocksArr?.length(),
+                    forwarded = msg.opt("forwarded") == true,
+                ) { index, key -> blocksArr?.optJSONObject(index)?.opt(key) }
+                if (!mentioned) return
             }
 
             val senderName = resolveSenderDisplayName(msg, authorObj, senderObj, senderId, kind, ctx)
             val preview = buildSanitizedPreview(msg, rawText, blocksArr, ctx)
 
-            val historyQueue = unreadLinesByConv.computeIfAbsent(convId) { ArrayDeque() }
             val line = UnreadMessageLine(
+                messageId = projection.id,
                 senderId = senderId.ifBlank { senderName },
                 senderName = senderName,
                 text = preview,
                 timestampMs = System.currentTimeMillis(),
             )
-            val snapshotLines: List<UnreadMessageLine> = synchronized(historyQueue) {
-                if (historyQueue.size >= MAX_MESSAGING_LINES) {
-                    historyQueue.removeFirst()
-                }
-                historyQueue.addLast(line)
-                historyQueue.toList()
-            }
+            postConversationNotification(convId, replay.appendNotification(convId, line), ctx, silent = false)
+        }
+    }
+
+    private fun refreshConversationNotification(convId: String, ctx: NotificationContextSnapshot) {
+        val lines = replay.unreadLines[convId]?.toList().orEmpty()
+        // Updating a notification the user has already dismissed would create a new alert.
+        val active = lines.isNotEmpty() && ctx.muteMap[convId] != "muted" && runCatching {
+            val manager = appContext.getSystemService(NotificationManager::class.java)
+            manager?.activeNotifications?.any {
+                it.id == notificationIdForConv(convId) && it.notification.channelId == CHANNEL_MESSAGES
+            } == true
+        }.getOrDefault(false)
+        if (!active) {
+            clearConversationNotification(convId)
+            return
+        }
+        postConversationNotification(convId, lines, ctx, silent = true)
+    }
+
+    private fun postConversationNotification(
+        convId: String,
+        snapshotLines: List<UnreadMessageLine>,
+        ctx: NotificationContextSnapshot,
+        silent: Boolean,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            clearConversationNotification(convId)
+            return
+        }
+        runCatching {
+            val latest = snapshotLines.last()
 
             val mePerson = Person.Builder()
                 .setName(ctx.currentUserDisplayName.ifBlank { "我" })
@@ -820,8 +812,8 @@ class RealtimeHub private constructor(private val appContext: Context) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val collapsedTitle = if (isGroup && convTitle != null) convTitle else senderName
-            val collapsedText = if (isGroup) "$senderName: $preview" else preview
+            val collapsedTitle = if (isGroup && convTitle != null) convTitle else latest.senderName
+            val collapsedText = if (isGroup) "${latest.senderName}: ${latest.text}" else latest.text
 
             val notification = NotificationCompat.Builder(appContext, CHANNEL_MESSAGES)
                 .setSmallIcon(R.drawable.ic_stat_duallane)
@@ -829,6 +821,9 @@ class RealtimeHub private constructor(private val appContext: Context) {
                 .setContentText(collapsedText)
                 .setStyle(messagingStyle)
                 .setNumber(snapshotLines.size)
+                .setWhen(latest.timestampMs)
+                .setOnlyAlertOnce(silent)
+                .setSilent(silent)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setAutoCancel(true)
@@ -836,31 +831,9 @@ class RealtimeHub private constructor(private val appContext: Context) {
                 .build()
 
             NotificationManagerCompat.from(appContext).notify(notifId, notification)
+        }.onFailure {
+            if (silent) clearConversationNotification(convId)
         }
-    }
-
-    private fun messageMentionsMeOrAll(
-        rawText: String,
-        blocksArr: JSONArray?,
-        ctx: NotificationContextSnapshot,
-    ): Boolean {
-        if (blocksArr != null) {
-            for (i in 0 until blocksArr.length()) {
-                val b = blocksArr.optJSONObject(i) ?: continue
-                if (b.optString("type") == "mention") {
-                    val uid = b.optString("userId").trim()
-                    val label = b.optString("label").removePrefix("@").trim()
-                    if (uid == "all" || label == "所有人") return true
-                    if (ctx.currentUserId.isNotEmpty() && uid == ctx.currentUserId) return true
-                }
-            }
-        }
-        if (rawText.contains("@所有人")) return true
-        val myName = ctx.currentUserDisplayName.trim()
-        if (myName.isNotEmpty() && myName != "我" && rawText.contains("@$myName")) {
-            return true
-        }
-        return false
     }
 
     private fun resolveSenderDisplayName(
@@ -877,13 +850,13 @@ class RealtimeHub private constructor(private val appContext: Context) {
             }
         }
         val candidates = listOf(
-            msg.optString("authorRemark"),
-            msg.optString("authorNickname"),
-            msg.optString("authorName"),
-            msg.optString("authorDisplayName"),
-            authorObj?.optString("displayName").orEmpty(),
-            senderObj?.optString("displayName").orEmpty(),
-            msg.optString("senderName"),
+            workspaceString(msg.opt("authorRemark")),
+            workspaceString(msg.opt("authorNickname")),
+            workspaceString(msg.opt("authorName")),
+            workspaceString(msg.opt("authorDisplayName")),
+            workspaceString(authorObj?.opt("displayName")),
+            workspaceString(senderObj?.opt("displayName")),
+            workspaceString(msg.opt("senderName")),
         )
         for (c in candidates) {
             val trimmed = c.trim()
@@ -997,9 +970,6 @@ class RealtimeHub private constructor(private val appContext: Context) {
 
     companion object {
         private const val CHANNEL_MESSAGES = "duallane_messages"
-        private const val MAX_BUFFERED_EVENTS = 160
-        private const val MAX_MESSAGING_LINES = 5
-        private val BACKOFF_STEPS_MS = longArrayOf(1500L, 3000L, 6000L, 15000L, 30000L)
 
         private val SYNTHETIC_BOT_HANDLE_REGEX = Regex("@__duallane_[A-Za-z0-9_-]+")
         private val PACK_SHARE_TOKEN_REGEX = Regex("\\[duallane-pack:[A-Za-z0-9_-]+\\]")
@@ -1018,8 +988,8 @@ class RealtimeHub private constructor(private val appContext: Context) {
             if (rawJson.isNullOrBlank()) return NotificationContextSnapshot()
             return runCatching {
                 val obj = JSONObject(rawJson)
-                val uid = obj.optString("currentUserId").trim()
-                val uname = obj.optString("currentUserDisplayName").trim().ifBlank { "我" }
+                val uid = workspaceString(obj.opt("currentUserId"))
+                val uname = workspaceString(obj.opt("currentUserDisplayName")).ifBlank { "我" }
 
                 val muteMap = HashMap<String, String>()
                 obj.optJSONObject("muteMap")?.let { mObj ->
@@ -1076,6 +1046,7 @@ class RealtimeHub private constructor(private val appContext: Context) {
                     memberNames = memberNames,
                     convTitles = convTitles,
                     convKinds = convKinds,
+                    cacheSessionId = if (obj.has("cacheSessionId")) workspaceString(obj.opt("cacheSessionId")) else null,
                 )
             }.getOrDefault(NotificationContextSnapshot())
         }

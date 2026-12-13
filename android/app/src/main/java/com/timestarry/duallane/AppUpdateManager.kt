@@ -13,29 +13,19 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipInputStream
 
-data class OtaBundleState(
-    val version: String,
-    val bundleId: String,
-    val sha256: String,
-    val minNativeVersionCode: Int,
-    val nativeVersionCodeAtInstall: Int,
-    val verified: Boolean,
-    val bootAttempts: Int,
-)
-
 class AppUpdateManager(
     private val appContext: Context,
     private val networkGateway: NetworkGateway,
 ) {
-    private val stateLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val otaRootDir = File(appContext.filesDir, "ota")
     private val bundlesRootDir = File(otaRootDir, "bundles")
     private val stateFile = File(otaRootDir, "state.json")
     private val apkUpdatesDir = File(appContext.cacheDir, "updates")
 
-    @Volatile
-    private var activeOtaState: OtaBundleState? = null
+    private val bundles = OtaBundleStore(
+        bundlesRootDir, ::readPersistedStateLocked, ::writePersistedStateLocked,
+    ) { runCatching { stateFile.delete() } }
 
     @Volatile
     private var lastDownloadedApk: File? = null
@@ -43,53 +33,14 @@ class AppUpdateManager(
     private var watchdogRunnable: Runnable? = null
 
     fun prepareBootState() {
-        synchronized(stateLock) {
-            val bundled = networkGateway.tokenVault.bundledConfig
-            val loaded = readPersistedStateLocked() ?: run {
-                activeOtaState = null
-                return
-            }
-
-            if (bundled.versionCode < loaded.minNativeVersionCode) {
-                clearActiveOtaLocked()
-                return
-            }
-
-            if (
-                bundled.versionCode > loaded.nativeVersionCodeAtInstall &&
-                compareSemver(bundled.appVersion, loaded.version) >= 0
-            ) {
-                clearActiveOtaLocked()
-                return
-            }
-
-            val indexFile = File(bundlesRootDir, "${loaded.sha256}/www/index.html")
-            if (!indexFile.isFile || indexFile.length() <= 0L) {
-                clearActiveOtaLocked()
-                return
-            }
-
-            if (!loaded.verified) {
-                if (loaded.bootAttempts >= 2) {
-                    clearActiveOtaLocked()
-                    return
-                }
-                val incremented = loaded.copy(bootAttempts = loaded.bootAttempts + 1)
-                writePersistedStateLocked(incremented)
-                activeOtaState = incremented
-            } else {
-                activeOtaState = loaded
-            }
-        }
+        cancelWatchdog()
+        val bundled = networkGateway.tokenVault.bundledConfig
+        bundles.prepareBoot(bundled.appVersion, bundled.versionCode)
     }
 
-    fun getActiveOtaState(): OtaBundleState? = activeOtaState
+    fun getActiveOtaState(): OtaBundleState? = bundles.active
 
-    fun getActiveWwwDir(): File? {
-        val state = activeOtaState ?: return null
-        val dir = File(bundlesRootDir, "${state.sha256}/www")
-        return if (dir.isDirectory) dir else null
-    }
+    fun getActiveWwwDir(): File? = bundles.activeWwwDir()
 
     fun getPendingApkFile(): File? {
         val f = lastDownloadedApk
@@ -98,12 +49,11 @@ class AppUpdateManager(
 
     fun startBootWatchdogIfNeeded(onRollbackRequired: () -> Unit) {
         cancelWatchdog()
-        val state = activeOtaState ?: return
+        val state = bundles.active ?: return
         if (state.verified) return
 
         val task = Runnable {
-            val current = activeOtaState
-            if (current != null && !current.verified) {
+            if (bundles.active === state) {
                 clearActiveOta()
                 onRollbackRequired()
             }
@@ -113,23 +63,13 @@ class AppUpdateManager(
     }
 
     fun markBundleHealthy() {
+        bundles.markHealthy()
         cancelWatchdog()
-        synchronized(stateLock) {
-            val state = activeOtaState ?: return
-            if (!state.verified || state.bootAttempts != 0) {
-                val healthy = state.copy(verified = true, bootAttempts = 0)
-                writePersistedStateLocked(healthy)
-                activeOtaState = healthy
-            }
-            pruneInactiveBundlesLocked(state.sha256)
-        }
     }
 
     fun clearActiveOta() {
         cancelWatchdog()
-        synchronized(stateLock) {
-            clearActiveOtaLocked()
-        }
+        bundles.clear()
     }
 
     fun downloadAndStageOta(
@@ -145,7 +85,7 @@ class AppUpdateManager(
             throw IllegalStateException("当前客户端底座版本较低，请使用应用内安装包升级")
         }
         val cleanExpectedSha = expectedSha256.trim().lowercase()
-        if (cleanExpectedSha.length != 64) {
+        if (!isOtaDigest(cleanExpectedSha)) {
             throw IllegalStateException("热更资源缺少完整性校验摘要")
         }
 
@@ -179,14 +119,6 @@ class AppUpdateManager(
                 throw IllegalStateException("热更包缺少入口文件 index.html")
             }
 
-            val finalBundleDir = File(bundlesRootDir, cleanExpectedSha)
-            if (finalBundleDir.exists()) {
-                finalBundleDir.deleteRecursively()
-            }
-            if (!stagingBundleDir.renameTo(finalBundleDir)) {
-                throw IllegalStateException("写入热更资源目录失败")
-            }
-
             val resolvedMinCode = if (minNativeVersionCode > 0) minNativeVersionCode else bundled.versionCode
             val newState = OtaBundleState(
                 version = version.trim().removePrefix("v"),
@@ -198,10 +130,7 @@ class AppUpdateManager(
                 bootAttempts = 0,
             )
 
-            synchronized(stateLock) {
-                writePersistedStateLocked(newState)
-                activeOtaState = newState
-            }
+            bundles.stage(stagingBundleDir, newState)
             onProgress("ready", 100, tempZipFile.length(), tempZipFile.length())
             return newState
         } finally {
@@ -440,28 +369,13 @@ class AppUpdateManager(
         watchdogRunnable = null
     }
 
-    private fun clearActiveOtaLocked() {
-        activeOtaState = null
-        runCatching { stateFile.delete() }
-        runCatching { bundlesRootDir.deleteRecursively() }
-    }
-
-    private fun pruneInactiveBundlesLocked(keepSha256: String) {
-        val children = bundlesRootDir.listFiles() ?: return
-        for (dir in children) {
-            if (dir.name != keepSha256) {
-                runCatching { dir.deleteRecursively() }
-            }
-        }
-    }
-
     private fun readPersistedStateLocked(): OtaBundleState? {
         if (!stateFile.isFile) return null
         return runCatching {
             val obj = JSONObject(stateFile.readText(Charsets.UTF_8))
             val version = obj.optString("version", "").trim()
             val sha256 = obj.optString("sha256", "").trim().lowercase()
-            if (version.isEmpty() || sha256.length != 64) return null
+            if (version.isEmpty() || !isOtaDigest(sha256)) return null
             OtaBundleState(
                 version = version,
                 bundleId = obj.optString("bundleId", sha256.take(12)),
@@ -491,19 +405,6 @@ class AppUpdateManager(
             stateFile.writeText(json.toString(), Charsets.UTF_8)
             runCatching { tmp.delete() }
         }
-    }
-
-    private fun compareSemver(a: String, b: String): Int {
-        val pa = a.trim().removePrefix("v").substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
-        val pb = b.trim().removePrefix("v").substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
-        val maxLen = maxOf(pa.size, pb.size, 3)
-        for (i in 0 until maxLen) {
-            val va = pa.getOrElse(i) { 0 }
-            val vb = pb.getOrElse(i) { 0 }
-            if (va > vb) return 1
-            if (va < vb) return -1
-        }
-        return 0
     }
 
     companion object {

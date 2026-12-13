@@ -5,6 +5,10 @@ export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
 }
 
+const messageClock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit", minute: "2-digit", hour12: false,
+});
+
 export function formatConversationTime(iso?: string): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
@@ -16,7 +20,7 @@ export function formatConversationTime(iso?: string): string {
     date.getMonth() === now.getMonth() &&
     date.getDate() === now.getDate();
   if (sameDay) {
-    return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+    return messageClock.format(date);
   }
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
@@ -36,11 +40,7 @@ export function formatConversationTime(iso?: string): string {
 export function formatMessageClock(iso: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
-  return new Date(ms).toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+  return messageClock.format(ms);
 }
 
 export function formatDateDivider(iso: string): string {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bookmark, Bot, Users } from "lucide-react";
+import { Bookmark, Bot } from "lucide-react";
 import { resolveAssetUrl } from "@/shared/emotes";
 
 export type BotAvatarColor =
@@ -92,12 +92,12 @@ export function resolveBotAvatarPalette(
 }
 
 const AVATAR_TONES = [
-  "bg-sky-500/15 text-sky-600 dark:text-sky-300",
-  "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300",
-  "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300",
-  "bg-amber-500/15 text-amber-600 dark:text-amber-300",
-  "bg-rose-500/15 text-rose-600 dark:text-rose-300",
-  "bg-violet-500/15 text-violet-600 dark:text-violet-300",
+  "bg-sky-500/15 text-sky-800 dark:text-sky-200",
+  "bg-indigo-500/15 text-indigo-800 dark:text-indigo-200",
+  "bg-emerald-500/15 text-emerald-800 dark:text-emerald-200",
+  "bg-amber-500/15 text-amber-800 dark:text-amber-200",
+  "bg-rose-500/15 text-rose-800 dark:text-rose-200",
+  "bg-violet-500/15 text-violet-800 dark:text-violet-200",
 ];
 
 function pickTone(seed: string): string {
@@ -140,7 +140,7 @@ export function Avatar({
     };
   }, [failedSrc]);
   const radius =
-    kind === "group" || kind === "saved" || kind === "bot"
+    kind === "group" || kind === "bot"
       ? Math.max(8, Math.round(size * 0.28))
       : size;
 
@@ -149,7 +149,7 @@ export function Avatar({
       <div
         data-avatar-kind="saved"
         style={{ width: size, height: size, borderRadius: radius }}
-        className={`shrink-0 flex items-center justify-center bg-[var(--dl-accent)] text-white shadow-xs ${className}`}
+        className={`shrink-0 flex items-center justify-center border border-accent/25 bg-accent-soft text-accent ${className}`}
       >
         <Bookmark size={Math.round(size * 0.48)} />
       </div>
@@ -192,9 +192,7 @@ export function Avatar({
           ? { boxShadow: `0 0 0 1.75px ${explicitBotColor.solid}` }
           : {}),
       }}
-      className={`relative shrink-0 overflow-hidden flex items-center justify-center font-semibold select-none border border-[var(--dl-border)] ${pickTone(
-        name || kind
-      )} ${className}`}
+      className={`relative shrink-0 overflow-hidden flex items-center justify-center font-semibold select-none border border-[var(--dl-border)] ${kind === "user" && !emoji && !showImg ? pickTone(name.trim()) : "bg-soft text-text"} ${className}`}
     >
       {showImg ? (
         <img
@@ -207,11 +205,9 @@ export function Avatar({
         <span style={{ fontSize: Math.round(size * 0.5) }} className="leading-none">
           {emoji}
         </span>
-      ) : kind === "group" ? (
-        <Users size={Math.round(size * 0.46)} />
       ) : (
         <span style={{ fontSize: Math.max(12, Math.round(size * 0.38)) }}>
-          {(name || "?").trim().slice(0, 1).toUpperCase()}
+          {(Array.from(name.trim())[0] || "?").toUpperCase()}
         </span>
       )}
     </div>

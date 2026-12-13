@@ -1,6 +1,7 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AtSign,
   Check,
   CheckCheck,
   ChevronDown,
@@ -9,12 +10,15 @@ import {
   Clock,
   Eye,
   FileText,
+  Forward,
   Image as ImageIcon,
   MessageSquareText,
   Package,
   Reply,
+  RotateCcw,
   Smile,
 } from "lucide-react";
+import { saveWorkspaceFile } from "@/store/workspace-source";
 import { nativeBridge } from "@/native/bridge";
 import {
   extractPackShareIdFromText,
@@ -25,13 +29,16 @@ import {
   resolveAssetUrl,
 } from "@/shared/emotes";
 import { formatBytes, formatMessageClock } from "@/shared/format";
-import { ChatMarkdown, type MarkdownMentionTarget } from "@/shared/markdown";
+import { ChatMarkdown } from "@/shared/markdown";
+import { textBroadcasts, type ReceivedMention } from "@/shared/received-mentions";
+import { canPreviewWorkspaceImage, isPendingMediaMessage, isStickerImageMimeType } from "@/shared/workspace-image";
 import { useEmoteStore } from "@/store/emote-store";
 import { useNavStore } from "@/store/nav-store";
 import {
   useWorkspaceStore,
   type CollapsePreferences,
   type V1Message,
+  type V1MessageAttachment,
 } from "@/store/workspace-store";
 import { Avatar } from "./Avatar";
 import { CardKitView } from "./CardKitView";
@@ -41,6 +48,10 @@ export function isLongChatMessageText(text: string): boolean {
   if (!text) return false;
   const lineCount = text.replace(/\r\n/g, "\n").split("\n").length;
   return lineCount > 12 || text.length > 720;
+}
+
+function isImageAttachment(file: V1MessageAttachment) {
+  return canPreviewWorkspaceImage(file.mimeType, file.url);
 }
 
 export function isMessageEffectivelyCollapsed(
@@ -59,7 +70,7 @@ export function isMessageEffectivelyCollapsed(
   );
   if (isSticker && collapsePrefs.collapseStickers) return true;
 
-  const hasImages = (msg.attachments || []).some((a) => a.mimeType.startsWith("image/"));
+  const hasImages = msg.attachments?.some(isImageAttachment);
   if (hasImages && collapsePrefs.collapseImages) return true;
 
   if (collapsePrefs.collapseLongMessages && isLongChatMessageText(msg.plainText)) {
@@ -69,33 +80,36 @@ export function isMessageEffectivelyCollapsed(
 }
 
 function DeliveryStatusIcon({
-  status,
-  frameless = false,
-  external = false,
+  status = "sent",
+  onMedia = false,
 }: {
   status?: V1Message["status"];
-  frameless?: boolean;
-  external?: boolean;
+  onMedia?: boolean;
 }) {
-  if (external) {
-    if (status === "sending") {
-      return <Clock size={12} className="text-[var(--dl-text-muted)] opacity-75" />;
-    }
-    if (status === "failed") {
-      return <AlertCircle size={13} className="text-rose-500" />;
-    }
-    if (status === "read") {
-      return <CheckCheck size={14} className="text-[var(--dl-accent)]" />;
-    }
-    return <Check size={13} className="text-[var(--dl-text-muted)] opacity-80" />;
-  }
-  const mutedCls = frameless ? "text-white/90" : "opacity-80";
-  if (status === "sending") return <Clock size={12} className={mutedCls} />;
-  if (status === "failed") return <AlertCircle size={13} className="text-rose-400" />;
-  if (status === "read") {
-    return <CheckCheck size={14} className={frameless ? "text-sky-300" : "opacity-95"} />;
-  }
-  return <Check size={13} className={mutedCls} />;
+  const label = { sending: "发送中", sent: "已发送", read: "已读", failed: "发送失败" }[status];
+  return (
+    <span role="img" aria-label={label} className="inline-flex shrink-0">
+      {status === "sending" ? <Clock size={13} /> :
+        status === "failed" ? <AlertCircle size={14} className={onMedia ? "text-rose-200" : "text-danger"} /> :
+        status === "read" ? <CheckCheck size={15} className={onMedia ? "text-sky-200" : "text-accent"} /> :
+        <Check size={14} />}
+    </span>
+  );
+}
+
+type MessageTouch = {
+  start: React.Touch;
+  phase: "pending" | "moving" | "opened";
+  offset: number;
+  triggeredHaptic: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  listeners: AbortController;
+};
+
+function replyOffset(start: React.Touch, point: React.Touch) {
+  const dx = point.clientX - start.clientX;
+  const dy = point.clientY - start.clientY;
+  return dx < -10 && -dx > Math.abs(dy) * 1.4 ? Math.max(-64, dx) : 0;
 }
 
 export function MessageItem({
@@ -106,11 +120,13 @@ export function MessageItem({
   replyTarget,
   highlighted,
   groupedWithPrev = false,
+  repeatedMinute = false,
   groupedWithNext = false,
   onQuickReply,
   onMentionSender,
   onJumpToMessage,
   selectMode = false,
+  editing = false,
   selected = false,
   onToggleSelect,
   onInspectReaction,
@@ -122,11 +138,13 @@ export function MessageItem({
   replyTarget?: V1Message;
   highlighted?: boolean;
   groupedWithPrev?: boolean;
+  repeatedMinute?: boolean;
   groupedWithNext?: boolean;
   onQuickReply: (msg: V1Message) => void;
   onMentionSender: (userId: string, displayName: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   selectMode?: boolean;
+  editing?: boolean;
   selected?: boolean;
   onToggleSelect?: (messageId: string) => void;
   onInspectReaction?: (emoji: string, users: string[]) => void;
@@ -144,40 +162,39 @@ export function MessageItem({
   const setSharedPackId = useNavStore((s) => s.setSharedPackId);
   const setLightboxMedia = useNavStore((s) => s.setLightboxMedia);
 
-  // Touch gestures: long-press for action sheet, swipe-left for reply, tap for Feishu-style time reveal
+  // Long-press for actions, swipe left to reply.
   const [swipeOffset, setSwipeOffset] = useState(0);
-  const [showTime, setShowTime] = useState(false);
   const [mediaExpandedSession, setMediaExpandedSession] = useState(false);
   const [longTextExpanded, setLongTextExpanded] = useState(false);
 
-  const touchState = useRef<{
-    startX: number;
-    startY: number;
-    triggeredHaptic: boolean;
-    longPressTimer: ReturnType<typeof setTimeout> | null;
-  }>({ startX: 0, startY: 0, triggeredHaptic: false, longPressTimer: null });
+  const touchState = useRef<MessageTouch | null>(null);
+  const canReply = !selectMode && !editing && !msg.recalledAt && !msg.hiddenByCurrentUser &&
+    msg.kind !== "system" && msg.status !== "sending" && msg.status !== "failed";
+  const cancelTouch = useCallback(() => {
+    const gesture = touchState.current;
+    if (!gesture) return;
+    clearTimeout(gesture.timer);
+    gesture.listeners.abort();
+    touchState.current = null;
+    if (gesture.offset) setSwipeOffset(0);
+  }, []);
 
-  const clearLongPress = () => {
-    if (touchState.current.longPressTimer) {
-      clearTimeout(touchState.current.longPressTimer);
-      touchState.current.longPressTimer = null;
-    }
-  };
+  useEffect(() => cancelTouch, [cancelTouch, canReply, msg.id, msg.recalledAt, selectMode]);
 
   const { markdownSource, mentionTargets } = useMemo(() => {
-    const targets: MarkdownMentionTarget[] = [];
+    const targets: ReceivedMention[] = [];
     if (msg.blocks && msg.blocks.length > 0) {
       let rebuilt = "";
       for (const b of msg.blocks) {
         if (b.type === "text") {
+          if (isGroup && !msg.forwarded) targets.push(...textBroadcasts(b.text, rebuilt.length));
           rebuilt += b.text;
         } else if (b.type === "mention") {
-          const resolved =
-            b.userId === "all" || b.label === "所有人"
-              ? "所有人"
-              : members[b.userId]?.displayName ||
-                (b.label.startsWith("__duallane_") ? "机器人" : b.label);
-          targets.push({ userId: b.userId, label: resolved });
+          const label = b.label.startsWith("__duallane_") ? "机器人" : b.label;
+          const resolved = msg.forwarded ? label : b.userId === "all" ? "所有人" : members[b.userId]?.displayName || label;
+          if (!msg.forwarded && b.userId && resolved && (isGroup || b.userId !== "all")) {
+            targets.push({ userId: b.userId, label: resolved, start: rebuilt.length });
+          }
           rebuilt += `@${resolved}`;
         } else if (b.type === "link") {
           rebuilt += b.label && b.label !== b.url ? `[${b.label}](${b.url})` : b.url;
@@ -189,8 +206,11 @@ export function MessageItem({
         return { markdownSource: rebuilt, mentionTargets: targets };
       }
     }
-    return { markdownSource: msg.plainText, mentionTargets: targets };
-  }, [msg.blocks, msg.plainText, members]);
+    return {
+      markdownSource: msg.plainText,
+      mentionTargets: isGroup && !msg.forwarded && !msg.blocks ? textBroadcasts(msg.plainText) : [],
+    };
+  }, [msg.blocks, msg.plainText, msg.forwarded, members, isGroup]);
 
   if (msg.kind === "system") {
     return (
@@ -207,11 +227,11 @@ export function MessageItem({
     return (
       <div className="my-2 flex justify-center items-center gap-2 px-6 text-[12px] text-[var(--dl-text-muted)]">
         <span>{isOwn ? "你撤回了一条消息" : `${msg.senderName} 撤回了一条消息`}</span>
-        {canReEdit && (
+        {canReEdit && !selectMode && !editing && (
           <button
             type="button"
             onClick={() => restoreRecalledDraft(msg.conversationId, msg.id)}
-            className="text-[var(--dl-accent)] font-medium active:opacity-70"
+            className="min-h-11 text-[var(--dl-accent)] font-medium active:opacity-70"
           >
             重新编辑
           </button>
@@ -242,8 +262,17 @@ export function MessageItem({
     (packShareBlock?.type === "emote_collection" ? packShareBlock.shareId : null) ||
     extractPackShareIdFromText(msg.plainText);
 
-  const imageAttachments = (msg.attachments || []).filter((a) => a.mimeType.startsWith("image/"));
-  const fileAttachments = (msg.attachments || []).filter((a) => !a.mimeType.startsWith("image/"));
+  const imageAttachments = (msg.attachments || []).filter(isImageAttachment);
+  const fileAttachments = (msg.attachments || []).filter((a) => !isImageAttachment(a));
+  const pendingMedia = isPendingMediaMessage(msg);
+  const previewImage = (img: V1MessageAttachment) => setLightboxMedia({
+    source: { conversationId: msg.conversationId, messageId: msg.id, threadRootId: msg.threadRootId },
+    src: resolveAssetUrl(img.url),
+    title: img.fileName,
+    attachmentId: img.id,
+    downloadUrl: resolveAssetUrl(img.downloadUrl || img.url),
+    favoriteInput: isStickerImageMimeType(img.mimeType) ? { messageId: msg.id, attachmentId: img.id } : undefined,
+  });
 
   const hasCaptionText = Boolean(
     msg.plainText &&
@@ -306,46 +335,99 @@ export function MessageItem({
     setMediaExpandedSession(true);
   };
 
+  const openActions = (target: EventTarget) => {
+    const gesture = touchState.current;
+    if (gesture) {
+      if (gesture.phase !== "pending") return;
+      gesture.phase = "opened";
+      clearTimeout(gesture.timer);
+      gesture.listeners.abort();
+    }
+    const key = target instanceof Element ? target.closest<HTMLElement>("[data-reaction]")?.dataset.reaction : undefined;
+    const users = key ? msg.reactions?.[key]?.users : undefined;
+    if (key && users?.length && onInspectReaction) onInspectReaction(key, users);
+    else setActionMessageId(msg.id);
+  };
+
   const handleTouchStart = (e: React.TouchEvent) => {
-    const t = e.touches[0];
-    touchState.current.startX = t.clientX;
-    touchState.current.startY = t.clientY;
-    touchState.current.triggeredHaptic = false;
-    clearLongPress();
-    touchState.current.longPressTimer = setTimeout(() => {
-      setActionMessageId(msg.id);
-    }, 420);
+    cancelTouch();
+    if (selectMode || e.touches.length !== 1) return;
+    const target = e.target;
+    if (target instanceof Element && target.closest("input,textarea,a,[contenteditable=true]")) return;
+    const listeners = new AbortController();
+    touchState.current = {
+      start: e.touches[0], phase: "pending", offset: 0, triggeredHaptic: false,
+      timer: setTimeout(() => openActions(target), 420), listeners,
+    };
+    // A second finger can land outside this row. Listen only during this gesture.
+    const options = { capture: true, passive: true, signal: listeners.signal };
+    document.addEventListener("touchstart", cancelTouch, options);
+    document.addEventListener("scroll", cancelTouch, options);
+    document.addEventListener("visibilitychange", cancelTouch, options);
+    window.addEventListener("pagehide", cancelTouch, options);
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
+    const gesture = touchState.current;
+    if (!gesture || gesture.phase === "opened") return;
     const t = e.touches[0];
-    const dx = t.clientX - touchState.current.startX;
-    const dy = t.clientY - touchState.current.startY;
-    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
-      clearLongPress();
+    if (e.touches.length !== 1 || t.identifier !== gesture.start.identifier) return cancelTouch();
+    if (Math.hypot(t.clientX - gesture.start.clientX, t.clientY - gesture.start.clientY) > 10) {
+      gesture.phase = "moving";
+      clearTimeout(gesture.timer);
     }
-    if (dx < -10 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-      const clamped = Math.max(-64, dx);
-      setSwipeOffset(clamped);
-      if (clamped <= -48 && !touchState.current.triggeredHaptic) {
-        touchState.current.triggeredHaptic = true;
-        nativeBridge.haptic("medium");
-      }
+    if (!canReply) return;
+    const offset = replyOffset(gesture.start, t);
+    if (offset === gesture.offset) return;
+    gesture.offset = offset;
+    setSwipeOffset(offset);
+    if (offset <= -48 && !gesture.triggeredHaptic) {
+      gesture.triggeredHaptic = true;
+      nativeBridge.haptic("medium");
     }
   };
 
-  const handleTouchEnd = () => {
-    clearLongPress();
-    if (swipeOffset <= -48) {
-      onQuickReply(msg);
-    }
-    if (swipeOffset !== 0) {
-      setSwipeOffset(0);
-    }
+  const handleTouchEnd = (event: React.TouchEvent) => {
+    const gesture = touchState.current;
+    if (!gesture) return;
+    const end = event.changedTouches[0];
+    const commit = canReply && gesture.offset <= -48 && event.touches.length === 0 &&
+      (!end || (end.identifier === gesture.start.identifier && replyOffset(gesture.start, end) <= -48));
+    // WebView may dispatch a compatibility click to a newly mounted sheet under the finger.
+    if ((gesture.phase === "opened" || commit) && event.cancelable) event.preventDefault();
+    cancelTouch();
+    if (commit) onQuickReply(msg);
   };
 
   const reactionEntries = Object.entries(msg.reactions || {}).filter(([, v]) => v.count > 0);
+  const locationRing = highlighted ? "outline-2 outline-offset-2 outline-[var(--dl-accent)]" : "";
   const clockStr = formatMessageClock(msg.createdAt);
+  const senderName = members[msg.senderId]?.displayName || msg.senderName;
+  const clock = <time dateTime={msg.createdAt} className="shrink-0 text-[11px] tabular-nums">{clockStr}</time>;
+  const retryable = isOwn && !selectMode && msg.status === "failed" &&
+    !!msg.clientMessageId && msg.id === "opt_" + msg.clientMessageId;
+  const receipt = isOwn && (
+    <span
+      data-testid={`msg-status-${msg.id}`}
+      className="mt-1 mr-0.5 flex shrink-0 items-center gap-1 text-[var(--dl-text-muted)]"
+    >
+      {msg.editedAt && <span className="mr-1 text-xs">已编辑</span>}
+      {clock}
+      {retryable ? (
+        <button
+          type="button"
+          className="inline-flex min-h-11 min-w-11 items-center justify-center gap-1 rounded-xl px-2 text-[13px] font-medium text-danger active:bg-[var(--dl-card)]"
+          onMouseDown={(event) => event.preventDefault()}
+          onTouchStart={(event) => event.stopPropagation()}
+          onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}
+          onClick={() => void useWorkspaceStore.getState().retryFailedMessage(msg.conversationId, msg.id)}
+        >
+          <RotateCcw size={14} aria-hidden="true" />
+          发送失败，重试
+        </button>
+      ) : <DeliveryStatusIcon status={msg.status} />}
+    </span>
+  );
 
   const bubbleRadiusCls = isOwn
     ? groupedWithPrev
@@ -365,13 +447,16 @@ export function MessageItem({
   return (
     <div
       id={`msg-${msg.id}`}
+      aria-current={highlighted ? "location" : undefined}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
-      onTouchCancel={handleTouchEnd}
+      onTouchCancel={cancelTouch}
+      onPointerCancel={cancelTouch}
       onContextMenu={(e) => {
+        if (e.target instanceof Element && e.target.closest("input,textarea,a,[contenteditable=true]")) return;
         e.preventDefault();
-        setActionMessageId(msg.id);
+        if (!selectMode) openActions(e.target);
       }}
       style={{
         transform: swipeOffset ? `translateX(${swipeOffset}px)` : undefined,
@@ -381,7 +466,7 @@ export function MessageItem({
         groupedWithPrev ? "pt-0.5" : "pt-1.5"
       } ${groupedWithNext ? "pb-0.5" : "pb-1.5"} ${
         isOwn ? "flex-row-reverse" : "flex-row"
-      } ${highlighted ? "bg-[var(--dl-accent-soft)] rounded-2xl transition-colors" : ""}`}
+      } ${selectMode ? "min-h-11 pl-[42px]" : ""} ${selectMode && selected ? "bg-[var(--dl-accent-soft)] rounded-2xl transition-colors" : ""}`}
     >
       {/* Swipe-to-reply indicator */}
       {swipeOffset < -14 && (
@@ -393,35 +478,36 @@ export function MessageItem({
         </div>
       )}
 
-      {/* Multi-select checkbox */}
-      {selectMode && !msg.recalledAt && (
+      {/* One action per row during selection, including links, file cards and reactions. */}
+      {selectMode && msg.status !== "sending" && msg.status !== "failed" && (
         <button
           type="button"
           onClick={() => onToggleSelect?.(msg.id)}
-          aria-label={selected ? "取消选择此消息" : "选择此消息"}
-          className={`self-center shrink-0 w-5 h-5 rounded-full border-2 flex items-center justify-center mr-1 ${
-            selected
-              ? "bg-[var(--dl-accent)] border-[var(--dl-accent)] text-white"
-              : "border-[var(--dl-text-muted)]/50 bg-transparent"
-          }`}
+          aria-label={`选择消息，${msg.senderName}，${clockStr}`}
+          aria-pressed={selected}
+          className="absolute inset-0 z-10 rounded-xl focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--dl-accent)]"
         >
-          {selected && <Check size={12} strokeWidth={3} />}
+          <span aria-hidden="true" className={`absolute left-3 top-1/2 -translate-y-1/2 size-5 rounded-full border-2 flex items-center justify-center ${
+            selected
+              ? "bg-[var(--dl-accent)] border-[var(--dl-accent)] text-on-accent"
+              : "border-[var(--dl-text-muted)]/50 bg-transparent"
+          }`}>
+            {selected && <Check size={12} strokeWidth={3} />}
+          </span>
         </button>
       )}
+      <div className="contents" inert={selectMode}>
 
-      {/* Feishu-style Peer Avatar on first message of burst, or timestamp gutter on follow-ups */}
+      {/* Keep the avatar gutter aligned through a run of messages. */}
       {!isOwn &&
         (!groupedWithPrev ? (
           <button
             type="button"
             onClick={() => {
-              if (selectMode) {
-                onToggleSelect?.(msg.id);
-              } else if (msg.senderId) {
-                useNavStore.getState().setProfileSheetUserId(msg.senderId);
-              }
+              if (msg.senderId) useNavStore.getState().setProfileSheetUserId(msg.senderId);
             }}
-            className="self-start mt-0.5 shrink-0"
+            aria-label={`查看 ${msg.senderName} 名片`}
+            className="self-start size-11 -mx-[5px] flex items-center justify-center shrink-0"
           >
             <Avatar
               name={msg.senderName}
@@ -432,69 +518,60 @@ export function MessageItem({
             />
           </button>
         ) : (
-          <div className="w-[34px] shrink-0 self-center flex items-center justify-end pr-0.5">
-            {showTime && (
-              <span className="text-[10px] font-medium tabular-nums text-[var(--dl-text-muted)] leading-none">
-                {clockStr}
-              </span>
-            )}
+          <div className={`flex w-[34px] shrink-0 self-center justify-center text-[var(--dl-text-muted)] ${
+            repeatedMinute && !highlighted && !selected ? "opacity-0" : ""
+          }`}>
+            {clock}
           </div>
         ))}
 
       <div
-        className={`flex flex-col min-w-0 max-w-[78%] ${
-          isOwn ? "items-end" : "items-start"
+        className={`flex min-w-0 flex-col ${
+          isOwn ? "max-w-[82%] items-end" : "max-w-[78%] items-start"
         }`}
       >
-        {/* Group sender name + Feishu-style @ quick mention badge + first-message inline time */}
-        {!isOwn && isGroup && !groupedWithPrev && (
-          <div className="flex items-center gap-1.5 mb-1 pl-0.5 max-w-full min-w-0">
-            <span className="text-[12px] font-medium text-[var(--dl-text-muted)] truncate max-w-[150px]">
-              {members[msg.senderId]?.displayName || msg.senderName}
-            </span>
+        {!isOwn && !groupedWithPrev && (
+          <div className={`flex max-w-full min-w-0 items-center gap-2 px-0.5 text-[var(--dl-text-muted)] ${
+            isGroup ? "-mt-1.5" : "mb-0.5"
+          }`}>
+            {isGroup && editing && (
+              <span className="inline-flex h-11 min-w-11 max-w-[180px] items-center text-[13px] font-semibold">
+                <span className="truncate">{senderName}</span>
+              </span>
+            )}
+            {isGroup && !editing && (
+              <button
+                type="button"
+                onClick={() => onMentionSender(msg.senderId, senderName)}
+                aria-label={`提及 ${senderName}`}
+                className="inline-flex h-11 min-w-11 max-w-[180px] items-center gap-1 rounded-lg text-[13px] font-semibold active:text-accent"
+              >
+                <span className="min-w-0 truncate">{senderName}</span>
+                <AtSign aria-hidden="true" size={14} className="shrink-0" />
+              </button>
+            )}
             {msg.kind === "bot" && (
-              <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] shrink-0">
+              <span className="shrink-0 rounded bg-[var(--dl-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dl-accent)]">
                 BOT
               </span>
             )}
-            <button
-              type="button"
-              onClick={() =>
-                onMentionSender(
-                  msg.senderId,
-                  members[msg.senderId]?.displayName || msg.senderName
-                )
-              }
-              aria-label={`提及 ${members[msg.senderId]?.displayName || msg.senderName}`}
-              className="px-1.5 py-0.2 rounded-full text-[11px] font-medium text-[var(--dl-accent)] bg-[var(--dl-accent-soft)] active:scale-95 shrink-0"
-            >
-              @TA
-            </button>
-            <span className="text-[10px] tabular-nums text-[var(--dl-text-muted)]/80 shrink-0">
-              {clockStr}
-            </span>
+            {clock}
           </div>
         )}
 
-        {/* First message top timestamp on tap in 1-on-1 DM or own message */}
-        {showTime && (!groupedWithPrev && (!isGroup || isOwn)) && (
-          <div className="mb-0.5 px-1 text-[10px] tabular-nums text-[var(--dl-text-muted)]">
-            {clockStr}
-          </div>
+        {msg.forwarded && (
+          <span className="mb-1 inline-flex items-center gap-1 px-0.5 text-xs text-muted select-none">
+            <Forward aria-hidden="true" size={13} />转发消息
+          </span>
         )}
 
         {/* COLLAPSED CAPSULE (Auto-Hide / Boss-Key / Local Collapse) */}
         {isWholeCapsuleCollapsed ? (
-          <div className="flex items-end gap-1.5 min-w-0 max-w-full">
-            {isOwn && (
-              <span className="shrink-0 mb-1 flex items-center gap-1">
-                <DeliveryStatusIcon status={msg.status} external />
-              </span>
-            )}
+          <div className={`flex items-end gap-1.5 min-w-0 max-w-full rounded-full ${locationRing}`}>
             <button
               type="button"
               onClick={handleExpandCollapsedCapsule}
-              className="px-3 py-1.5 rounded-full border border-dashed border-[var(--dl-border)] bg-[var(--dl-surface)] text-[12.5px] font-medium text-[var(--dl-text-muted)] flex items-center gap-1.5 active:scale-95 transition"
+              className="min-h-11 px-3 py-1.5 rounded-full border border-dashed border-[var(--dl-border)] bg-[var(--dl-surface)] text-[12.5px] font-medium text-[var(--dl-text-muted)] flex items-center gap-1.5 active:scale-95 transition"
             >
               {builtInSticker || customStickerSrc ? (
                 <Smile size={14} className="text-[var(--dl-accent)] shrink-0" />
@@ -508,13 +585,12 @@ export function MessageItem({
           </div>
         ) : isFrameless ? (
           /* FRAMELESS STANDALONE STICKER OR SINGLE IMAGE */
-          <div className="relative inline-block max-w-full group">
+          <div className={`relative inline-block max-w-full group rounded-2xl ${locationRing}`}>
             {isFramelessSticker ? (
-              <img
-                src={resolveAssetUrl(builtInSticker?.src || customStickerSrc || "")}
-                alt={builtInSticker?.label || "贴纸"}
+              <button type="button" disabled={pendingMedia} className="block max-w-full rounded-2xl enabled:active:scale-[0.98] transition"
                 onClick={() =>
                   setLightboxMedia({
+                    source: { conversationId: msg.conversationId, messageId: msg.id, threadRootId: msg.threadRootId },
                     src: resolveAssetUrl(builtInSticker?.src || customStickerSrc || ""),
                     title: builtInSticker?.label || "贴纸",
                     favoriteInput: {
@@ -526,46 +602,29 @@ export function MessageItem({
                     },
                   })
                 }
-                className="w-32 h-32 max-w-full object-contain drop-shadow-sm active:scale-[0.98] transition"
-              />
+              >
+                <img src={resolveAssetUrl(builtInSticker?.src || customStickerSrc || "")}
+                  alt={builtInSticker?.label || "贴纸"} className="w-32 h-32 max-w-full object-contain drop-shadow-sm" />
+              </button>
             ) : (
-              <img
-                src={resolveAssetUrl(imageAttachments[0].url)}
-                alt={imageAttachments[0].fileName}
-                onClick={() =>
-                  setLightboxMedia({
-                    src: resolveAssetUrl(imageAttachments[0].url),
-                    title: imageAttachments[0].fileName,
-                    downloadUrl: resolveAssetUrl(
-                      imageAttachments[0].downloadUrl || imageAttachments[0].url
-                    ),
-                    favoriteInput: {
-                      messageId: msg.id,
-                      attachmentId: imageAttachments[0].id,
-                    },
-                  })
-                }
-                className="max-w-[min(240px,100%)] max-h-[300px] rounded-2xl object-cover shadow-sm active:opacity-95"
-              />
+              <button type="button" disabled={pendingMedia} className="block max-w-full rounded-2xl enabled:active:opacity-95"
+                onClick={() => previewImage(imageAttachments[0])}
+              >
+                <img src={resolveAssetUrl(imageAttachments[0].url)} alt={imageAttachments[0].fileName}
+                  className="max-w-[min(240px,100%)] max-h-[300px] rounded-2xl object-cover shadow-sm" />
+              </button>
             )}
-            <div className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded-full bg-black/50 backdrop-blur-xs text-white text-[10px] flex items-center gap-1">
-              <span>{clockStr}</span>
-              {isOwn && <DeliveryStatusIcon status={msg.status} frameless />}
-            </div>
+            {isOwn && !retryable && (
+              <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-white backdrop-blur-xs">
+                {msg.editedAt && <span className="text-xs">已编辑</span>}
+                {clock}
+                <DeliveryStatusIcon status={msg.status} onMedia />
+              </div>
+            )}
           </div>
         ) : packShareId ? (
           /* STICKER PACK SHARE CARD */
-          <div className="flex items-end gap-1.5 min-w-0 max-w-full">
-            {isOwn && (
-              <span className="shrink-0 mb-1 flex items-center gap-1">
-                {showTime && groupedWithPrev && (
-                  <span className="text-[10px] tabular-nums text-[var(--dl-text-muted)]">
-                    {clockStr}
-                  </span>
-                )}
-                <DeliveryStatusIcon status={msg.status} external />
-              </span>
-            )}
+          <div className={`flex items-end gap-1.5 min-w-0 max-w-full rounded-2xl ${locationRing}`}>
             <button
               type="button"
               onClick={() => setSharedPackId(packShareId)}
@@ -607,70 +666,48 @@ export function MessageItem({
         ) : (
           /* COMPACT FEISHU / TG STANDARD MESSAGE BUBBLE */
           <div className="flex items-end gap-1.5 min-w-0 max-w-full">
-            {isOwn && (
-              <span
-                data-testid={`msg-status-${msg.id}`}
-                className="shrink-0 mb-1 flex items-center gap-1"
-              >
-                {showTime && groupedWithPrev && (
-                  <span className="text-[10px] tabular-nums text-[var(--dl-text-muted)]">
-                    {clockStr}
-                  </span>
-                )}
-                <DeliveryStatusIcon status={msg.status} external />
-              </span>
-            )}
             <div
-              onClick={() => setShowTime((v) => !v)}
-              className={`relative max-w-full min-w-0 overflow-hidden px-3.5 py-2 shadow-2xs [overflow-wrap:anywhere] break-words ${bubbleRadiusCls} ${
+              className={`relative max-w-full min-w-0 overflow-hidden px-3.5 py-2 shadow-2xs [overflow-wrap:anywhere] break-words ${bubbleRadiusCls} ${locationRing} ${
                 isOwn
                   ? "bg-[var(--dl-bubble-own)] text-[var(--dl-bubble-own-text)]"
                   : "bg-[var(--dl-bubble-peer)] text-[var(--dl-text)] border border-[var(--dl-border)]"
               }`}
             >
-              {/* Feishu-Inspired Lightweight DualLane Reply Quote */}
               {(replyTarget || msg.replyToId) && (
-                <div
-                  role="button"
-                  tabIndex={0}
+                <button
+                  type="button"
+                  disabled={!msg.replyToId || !onJumpToMessage}
                   onClick={(ev) => {
                     ev.stopPropagation();
                     if (msg.replyToId) onJumpToMessage?.(msg.replyToId);
                   }}
-                  onKeyDown={(ev) => {
-                    if ((ev.key === "Enter" || ev.key === " ") && msg.replyToId) {
-                      ev.preventDefault();
-                      ev.stopPropagation();
-                      onJumpToMessage?.(msg.replyToId);
-                    }
-                  }}
-                  className={`mb-1.5 -mx-1 flex w-full max-w-full min-w-0 items-stretch gap-2 overflow-hidden rounded-md px-1 py-0.5 text-left transition ${
-                    isOwn ? "active:bg-white/10" : "active:bg-black/5 dark:active:bg-white/5"
+                  className={`mb-1.5 -mx-1 flex min-h-11 w-full max-w-full min-w-0 items-stretch gap-2 overflow-hidden rounded-md px-1 py-0.5 text-left transition ${
+                    isOwn ? "active:bg-[var(--dl-text)]/[0.06]" : "active:bg-[var(--dl-accent-soft)]"
                   }`}
                 >
                   <span
                     aria-hidden="true"
                     className={`my-[2.5px] w-[2px] shrink-0 rounded-full ${
-                      isOwn ? "bg-white/45" : "bg-[var(--dl-text-muted)]/40"
+                      isOwn ? "bg-current/60" : "bg-[var(--dl-accent)]/65"
                     }`}
                   />
                   <span
-                    className={`min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.45] [overflow-wrap:anywhere] break-all ${
-                      isOwn ? "text-white/78" : "text-[var(--dl-text-muted)]"
+                    className={`min-w-0 flex-1 self-center text-[13px] leading-[1.45] [overflow-wrap:anywhere] ${
+                      isOwn ? "text-inherit" : "text-[var(--dl-text-muted)]"
                     }`}
                   >
-                    <span className={`font-medium ${isOwn ? "text-white/90" : "text-[var(--dl-text)]/80"}`}>
+                    <span className={`mb-0.5 block truncate text-xs font-semibold ${isOwn ? "text-inherit" : "text-[var(--dl-text)]"}`}>
                       {replyTarget
-                        ? `回复 ${members[replyTarget.senderId]?.displayName || replyTarget.senderName}：`
-                        : "引用消息："}
+                        ? `回复 ${members[replyTarget.senderId]?.displayName || replyTarget.senderName}`
+                        : "引用消息"}
                     </span>
-                    <span>
+                    <span className="line-clamp-2 text-balance">
                       {replyTarget
                         ? formatConversationPreviewText(replyTarget.plainText) || "[媒体消息]"
                         : "原消息已不在当前窗口"}
                     </span>
                   </span>
-                </div>
+                </button>
               )}
 
               {/* Sticker inside replied bubble */}
@@ -680,8 +717,8 @@ export function MessageItem({
                     <button
                       type="button"
                       onClick={handleExpandCollapsedCapsule}
-                      className={`px-2.5 py-1 rounded-full text-[12px] font-medium flex items-center gap-1 ${
-                        isOwn ? "bg-black/20 text-white" : "bg-[var(--dl-card)] text-[var(--dl-text-muted)]"
+                      className={`min-h-11 px-2.5 py-1 rounded-full text-[12px] font-medium flex items-center gap-1 ${
+                        isOwn ? "bg-[var(--dl-text)]/[0.08] text-inherit" : "bg-[var(--dl-card)] text-[var(--dl-text-muted)]"
                       }`}
                     >
                       <Smile size={13} />
@@ -706,7 +743,7 @@ export function MessageItem({
                       onClick={handleExpandCollapsedCapsule}
                       className={`px-3 py-1.5 rounded-xl text-[12.5px] font-medium flex items-center gap-1.5 ${
                         isOwn
-                          ? "bg-black/20 text-white"
+                          ? "bg-[var(--dl-text)]/[0.08] text-inherit"
                           : "bg-[var(--dl-card)] text-[var(--dl-text-muted)] border border-dashed border-[var(--dl-border)]"
                       }`}
                     >
@@ -724,49 +761,22 @@ export function MessageItem({
                       }`}
                     >
                       {imageAttachments.map((img) => (
-                        <img
+                        <button
                           key={img.id}
-                          src={resolveAssetUrl(img.url)}
-                          alt={img.fileName}
+                          type="button"
+                          disabled={pendingMedia}
+                          className="min-w-0 rounded-xl enabled:active:opacity-95"
                           onClick={(ev) => {
                             ev.stopPropagation();
-                            setLightboxMedia({
-                              src: resolveAssetUrl(img.url),
-                              title: img.fileName,
-                              downloadUrl: resolveAssetUrl(img.downloadUrl || img.url),
-                              favoriteInput: { messageId: msg.id, attachmentId: img.id },
-                            });
+                            previewImage(img);
                           }}
-                          className="max-h-48 w-full max-w-full rounded-xl object-cover"
-                        />
+                        >
+                          <img src={resolveAssetUrl(img.url)} alt={img.fileName}
+                            className="max-h-48 w-full max-w-full rounded-xl object-cover" />
+                        </button>
                       ))}
                     </div>
                   )}
-                </div>
-              )}
-
-              {/* File attachments */}
-              {fileAttachments.length > 0 && (
-                <div className="space-y-1.5 mb-1.5 max-w-full min-w-0">
-                  {fileAttachments.map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        nativeBridge.openExternalUrl(resolveAssetUrl(f.downloadUrl || f.url));
-                      }}
-                      className={`w-full max-w-full min-w-0 flex items-center gap-2.5 p-2 rounded-xl text-left overflow-hidden ${
-                        isOwn ? "bg-black/15" : "bg-[var(--dl-card)]"
-                      }`}
-                    >
-                      <FileText size={20} className="shrink-0 opacity-85" />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[13px] font-medium truncate">{f.fileName}</div>
-                        <div className="text-[11px] opacity-75">{formatBytes(f.byteSize)}</div>
-                      </div>
-                    </button>
-                  ))}
                 </div>
               )}
 
@@ -783,7 +793,7 @@ export function MessageItem({
                       tone={isOwn ? "own" : "peer"}
                       lane="workspace"
                       mentions={mentionTargets}
-                      onMentionClick={(uid, label) => {
+                      onMentionClick={editing ? undefined : (uid, label) => {
                         if (uid === "all" && !isGroup) return;
                         onMentionSender(uid, label);
                       }}
@@ -796,9 +806,9 @@ export function MessageItem({
                         ev.stopPropagation();
                         setLongTextExpanded(true);
                       }}
-                      className={`mt-1.5 px-2.5 py-1 rounded-lg text-[12px] font-semibold flex items-center gap-1 ${
+                      className={`mt-1.5 min-h-11 px-2.5 py-1 rounded-lg text-[12px] font-semibold flex items-center gap-1 ${
                         isOwn
-                          ? "bg-white/20 text-white"
+                          ? "bg-[var(--dl-text)]/[0.08] text-inherit"
                           : "bg-[var(--dl-accent-soft)] text-[var(--dl-accent)]"
                       }`}
                     >
@@ -813,9 +823,9 @@ export function MessageItem({
                         ev.stopPropagation();
                         setLongTextExpanded(false);
                       }}
-                      className={`mt-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium flex items-center gap-1 ${
+                      className={`mt-1.5 min-h-11 px-2.5 py-1 rounded-lg text-[12px] font-medium flex items-center gap-1 ${
                         isOwn
-                          ? "bg-white/15 text-white/90"
+                          ? "bg-[var(--dl-text)]/[0.08] text-inherit"
                           : "bg-[var(--dl-card)] text-[var(--dl-text-muted)]"
                       }`}
                     >
@@ -823,11 +833,36 @@ export function MessageItem({
                       <span>收起长文</span>
                     </button>
                   )}
-                  {msg.editedAt && (
-                    <span className="mt-0.5 inline-block text-[11px] opacity-65 select-none">
-                      (已编辑)
+                  {!isOwn && msg.editedAt && (
+                    <span className="mt-0.5 inline-block text-xs select-none">
+                      已编辑
                     </span>
                   )}
+                </div>
+              )}
+
+              {/* File attachments */}
+              {fileAttachments.length > 0 && (
+                <div className="space-y-1.5 [&:not(:first-child)]:mt-1.5 max-w-full min-w-0">
+                  {fileAttachments.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void saveWorkspaceFile(f.id, f.fileName);
+                      }}
+                      className={`w-full max-w-full min-w-0 flex items-center gap-2.5 p-2 rounded-xl text-left overflow-hidden ${
+                        isOwn ? "border border-current/20 bg-[var(--dl-text)]/[0.08]" : "bg-[var(--dl-card)]"
+                      }`}
+                    >
+                      <FileText size={20} className="shrink-0 opacity-85" />
+                      <div className="min-w-0 flex-1">
+                        <div className="line-clamp-2 text-[13px] font-medium [overflow-wrap:anywhere]">{f.fileName}</div>
+                        <div className="text-xs tabular-nums">{formatBytes(f.byteSize)}</div>
+                      </div>
+                    </button>
+                  ))}
                 </div>
               )}
 
@@ -836,19 +871,21 @@ export function MessageItem({
               {!msg.recalledAt && msg.cardReferences?.map((reference) =>
                 <WorkspaceCardView key={reference.cardId} reference={reference} />)}
 
-              {!hasCaptionText && msg.editedAt && (
-                <div className="mt-0.5 text-[11px] opacity-65 text-right select-none">(已编辑)</div>
+              {!isOwn && !hasCaptionText && msg.editedAt && (
+                <div className="mt-0.5 text-xs text-right select-none">已编辑</div>
               )}
             </div>
           </div>
         )}
+
+        {(!isFrameless || retryable) && receipt}
 
         {/* Channel-forwarded thread reply backlink */}
         {msg.threadRootId && !msg.recalledAt && (
           <button
             type="button"
             onClick={() => setThreadRootId(msg.threadRootId!)}
-            className="mt-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium text-[var(--dl-accent)] bg-[var(--dl-accent-soft)] inline-flex items-center gap-1 active:opacity-80"
+            className="mt-1 min-h-11 px-2.5 py-0.5 rounded-full text-[11px] font-medium text-[var(--dl-accent)] bg-[var(--dl-accent-soft)] inline-flex items-center gap-1 active:opacity-80"
           >
             <MessageSquareText size={11} className="shrink-0" />
             <span>源自话题讨论 · 查看话题</span>
@@ -865,21 +902,21 @@ export function MessageItem({
               <button
                 key={key}
                 type="button"
+                data-reaction={key}
                 onClick={() => void toggleReaction(msg.conversationId, msg.id, key)}
-                onContextMenu={(e) => {
-                  if (onInspectReaction && info.users?.length) {
-                    e.preventDefault();
-                    onInspectReaction(key, info.users);
-                  }
-                }}
-                className={`px-2 py-0.5 rounded-full text-[11px] flex items-center gap-1 border transition-transform duration-150 active:scale-95 tabular-nums ${
+                className="inline-flex min-h-11 min-w-11 items-center justify-center active:scale-95"
+                aria-pressed={info.reactedByMe}
+                aria-label={`${key}，${info.count} 人回应`}
+              >
+                <span className={`px-2 py-1 rounded-full text-xs flex items-center gap-1 border tabular-nums ${
                   info.reactedByMe
                     ? "bg-[var(--dl-accent-soft)] border-[var(--dl-accent)] text-[var(--dl-accent)] font-semibold"
                     : "bg-[var(--dl-surface)] border-[var(--dl-border)] text-[var(--dl-text-muted)]"
                 }`}
               >
-                <ReactionGlyph emoteKey={key} customSrcMap={customSrcMap} />
-                <span>{info.count}</span>
+                  <ReactionGlyph emoteKey={key} customSrcMap={customSrcMap} />
+                  <span>{info.count}</span>
+                </span>
               </button>
             ))}
           </div>
@@ -891,7 +928,7 @@ export function MessageItem({
             type="button"
             data-testid="feishu-inline-topic-card"
             onClick={() => setThreadRootId(msg.id)}
-            className="mt-1.5 w-fit min-w-[196px] max-w-[min(320px,78vw)] rounded-xl border border-[var(--dl-accent)]/25 bg-[var(--dl-surface)]/95 px-2.5 py-2 text-left flex flex-col gap-1 shadow-2xs active:opacity-85 transition-opacity duration-150"
+            className="mt-1.5 min-h-11 justify-center w-fit min-w-[min(196px,100%)] max-w-full rounded-xl border border-[var(--dl-accent)]/25 bg-[var(--dl-surface)]/95 px-2.5 py-2 text-left flex flex-col gap-1 shadow-2xs active:opacity-85 transition-opacity duration-150"
           >
             {(msg.threadPreviewReplies || []).length > 0 && (
               <div className="space-y-0.5 border-l-2 border-[var(--dl-accent)]/45 pl-2 w-full">
@@ -925,6 +962,7 @@ export function MessageItem({
             </div>
           </button>
         )}
+      </div>
       </div>
     </div>
   );

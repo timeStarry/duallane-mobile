@@ -3,6 +3,7 @@ import { Check, Copy, ExternalLink, ShieldAlert } from "lucide-react";
 import { BottomSheet } from "@/components/BottomSheet";
 import { nativeBridge } from "@/native/bridge";
 import { getBuiltInEmote, resolveAssetUrl } from "@/shared/emotes";
+import { textBroadcasts, type ReceivedMention } from "@/shared/received-mentions";
 import { useNavStore } from "@/store/nav-store";
 
 export const WHITELISTED_EXTERNAL_DOMAINS: readonly string[] = [
@@ -30,9 +31,11 @@ export const WHITELISTED_EXTERNAL_DOMAINS: readonly string[] = [
   "feishu.cn",
 ];
 
-export interface MarkdownMentionTarget {
-  userId: string;
-  label: string;
+interface InlineOptions {
+  tone: "own" | "peer";
+  lane: "workspace" | "direct";
+  mentions?: ReadonlyMap<number, ReceivedMention>;
+  onMentionClick?: (userId: string, label: string) => void;
 }
 
 export function isWhitelistedDomain(hostname: string, extraAllowedHost?: string): boolean {
@@ -168,14 +171,14 @@ function CodeFenceBlock({
       onClick={(ev) => ev.stopPropagation()}
       className={`my-1.5 rounded-xl overflow-hidden border max-w-full ${
         tone === "own"
-          ? "bg-black/25 border-white/18 text-white"
+          ? "bg-[var(--dl-text)]/[0.08] border-current/20 text-inherit"
           : "bg-[var(--dl-card)] border-[var(--dl-border)] text-[var(--dl-text)]"
       }`}
     >
       <div
         className={`px-3 py-1.5 flex items-center justify-between text-[11px] border-b ${
           tone === "own"
-            ? "bg-black/20 border-white/12 text-white/80"
+            ? "bg-[var(--dl-text)]/[0.06] border-current/20 text-inherit"
             : "bg-[var(--dl-surface)]/75 border-[var(--dl-border)] text-[var(--dl-text-muted)]"
         }`}
       >
@@ -188,7 +191,7 @@ function CodeFenceBlock({
           aria-label="复制代码"
           className={`px-2 py-0.5 rounded-md flex items-center gap-1 font-medium transition active:scale-95 ${
             tone === "own"
-              ? "bg-white/15 text-white active:bg-white/25"
+              ? "bg-[var(--dl-text)]/[0.08] text-inherit active:bg-[var(--dl-text)]/15"
               : "bg-[var(--dl-card)] text-[var(--dl-accent)] active:opacity-80"
           }`}
         >
@@ -203,32 +206,13 @@ function CodeFenceBlock({
   );
 }
 
-function isMentionBoundary(ch: string | undefined): boolean {
-  if (!ch) return true;
-  return /[\s,.;:!?，。；：！？、)）\]】"'”’]/u.test(ch);
-}
-
 function renderTextWithMentionsAndEmotes(
   text: string,
   keyPrefix: string,
-  tone: "own" | "peer",
-  mentions: MarkdownMentionTarget[],
-  onMentionClick?: (userId: string, label: string) => void
+  { tone, mentions, onMentionClick }: InlineOptions,
+  sourceStart: number
 ): React.ReactNode[] {
   if (!text) return [];
-
-  // Combine @所有人 + explicit member mentions (longest label first)
-  const mentionMap = new Map<string, MarkdownMentionTarget>();
-  mentionMap.set("所有人", { userId: "all", label: "所有人" });
-  for (const m of mentions) {
-    const clean = m.label.replace(/^@+/, "").trim();
-    if (clean) {
-      mentionMap.set(clean, { userId: m.userId, label: clean });
-    }
-  }
-  const sortedCandidates = Array.from(mentionMap.values()).sort(
-    (a, b) => b.label.length - a.label.length
-  );
 
   const out: React.ReactNode[] = [];
   let cursor = 0;
@@ -271,27 +255,19 @@ function renderTextWithMentionsAndEmotes(
       }
     }
 
-    // Check @mention or @所有人
-    if (ch === "@") {
-      let matched: MarkdownMentionTarget | null = null;
-      for (const c of sortedCandidates) {
-        if (text.startsWith(c.label, cursor + 1)) {
-          const nextCh = text[cursor + 1 + c.label.length];
-          if (isMentionBoundary(nextCh)) {
-            matched = c;
-            break;
-          }
-        }
-      }
-      if (matched) {
+    // Match the original block position. Identical labels may name different members.
+    if (ch === "@" && mentions) {
+      const target = mentions.get(sourceStart + cursor);
+      if (target && text.startsWith(target.label, cursor + 1)) {
         if (cursor > plainStart) {
           out.push(text.slice(plainStart, cursor));
         }
-        const target = matched;
-        const isAll = target.userId === "all" || target.label === "所有人";
+        const isAll = target.userId === "all";
+        const Mention = onMentionClick ? "button" : "span";
         out.push(
-          <span
+          <Mention
             key={`${keyPrefix}_mt_${keySeq++}`}
+            type={onMentionClick ? "button" : undefined}
             data-mention-id={target.userId}
             onClick={(ev) => {
               if (!onMentionClick) return;
@@ -301,15 +277,15 @@ function renderTextWithMentionsAndEmotes(
             className={`inline font-semibold px-1.5 py-0.5 rounded-md mx-0.5 break-all [overflow-wrap:anywhere] ${
               tone === "own"
                 ? isAll
-                  ? "bg-amber-300/30 text-white ring-1 ring-white/35"
-                  : "bg-white/22 text-white"
+                  ? "bg-[var(--dl-text)]/[0.12] text-inherit ring-1 ring-current/40"
+                  : "bg-[var(--dl-text)]/[0.09] text-inherit"
                 : isAll
                 ? "bg-amber-500/16 text-amber-700 dark:text-amber-300"
                 : "bg-[var(--dl-accent-soft)] text-[var(--dl-accent)]"
             } ${onMentionClick ? "cursor-pointer active:opacity-75" : ""}`}
           >
             @{target.label}
-          </span>
+          </Mention>
         );
         cursor += 1 + target.label.length;
         plainStart = cursor;
@@ -330,9 +306,8 @@ function renderTextWithMentionsAndEmotes(
 function renderFormattedText(
   text: string,
   keyPrefix: string,
-  tone: "own" | "peer",
-  mentions: MarkdownMentionTarget[],
-  onMentionClick?: (userId: string, label: string) => void
+  options: InlineOptions,
+  sourceStart: number
 ): React.ReactNode[] {
   const out: React.ReactNode[] = [];
   const pattern = /(\*\*[^*\n]+?\*\*|~~[^~\n]+?~~|(?<![*\w])\*[^*\s\n][^*\n]*?\*(?![*\w]))/g;
@@ -346,9 +321,8 @@ function renderFormattedText(
         ...renderTextWithMentionsAndEmotes(
           text.slice(lastIdx, m.index),
           `${keyPrefix}_t_${seq++}`,
-          tone,
-          mentions,
-          onMentionClick
+          options,
+          sourceStart + lastIdx
         )
       );
     }
@@ -359,21 +333,19 @@ function renderFormattedText(
           {renderTextWithMentionsAndEmotes(
             tok.slice(2, -2),
             `${keyPrefix}_bi_${seq}`,
-            tone,
-            mentions,
-            onMentionClick
+            options,
+            sourceStart + m.index + 2
           )}
         </strong>
       );
     } else if (tok.startsWith("~~") && tok.endsWith("~~")) {
       out.push(
-        <del key={`${keyPrefix}_s_${seq++}`} className="line-through opacity-80">
+        <del key={`${keyPrefix}_s_${seq++}`} className="line-through">
           {renderTextWithMentionsAndEmotes(
             tok.slice(2, -2),
             `${keyPrefix}_si_${seq}`,
-            tone,
-            mentions,
-            onMentionClick
+            options,
+            sourceStart + m.index + 2
           )}
         </del>
       );
@@ -383,9 +355,8 @@ function renderFormattedText(
           {renderTextWithMentionsAndEmotes(
             tok.slice(1, -1),
             `${keyPrefix}_ii_${seq}`,
-            tone,
-            mentions,
-            onMentionClick
+            options,
+            sourceStart + m.index + 1
           )}
         </em>
       );
@@ -400,9 +371,8 @@ function renderFormattedText(
       ...renderTextWithMentionsAndEmotes(
         text.slice(lastIdx),
         `${keyPrefix}_tail`,
-        tone,
-        mentions,
-        onMentionClick
+        options,
+        sourceStart + lastIdx
       )
     );
   }
@@ -413,14 +383,10 @@ function renderFormattedText(
 function renderInlineMarkdown(
   text: string,
   keyPrefix: string,
-  options: {
-    tone: "own" | "peer";
-    lane: "workspace" | "direct";
-    mentions: MarkdownMentionTarget[];
-    onMentionClick?: (userId: string, label: string) => void;
-  }
+  options: InlineOptions,
+  sourceStart: number
 ): React.ReactNode[] {
-  const { tone, lane, mentions, onMentionClick } = options;
+  const { tone, lane } = options;
   const out: React.ReactNode[] = [];
   // Priority 1: inline `code`, Markdown [label](url), or bare http(s):// auto-link
   const tokenRe =
@@ -431,7 +397,7 @@ function renderInlineMarkdown(
 
   const linkCls =
     tone === "own"
-      ? "inline text-left font-medium text-white underline decoration-white/75 underline-offset-2 break-all [overflow-wrap:anywhere] active:opacity-75"
+      ? "inline text-left font-medium text-inherit underline decoration-current underline-offset-2 break-all [overflow-wrap:anywhere] active:opacity-75"
       : "inline text-left font-medium text-[var(--dl-accent)] underline underline-offset-2 break-all [overflow-wrap:anywhere] active:opacity-75";
 
   while ((match = tokenRe.exec(text)) !== null) {
@@ -440,9 +406,8 @@ function renderInlineMarkdown(
         ...renderFormattedText(
           text.slice(lastIndex, match.index),
           `${keyPrefix}_f_${seq++}`,
-          tone,
-          mentions,
-          onMentionClick
+          options,
+          sourceStart + lastIndex
         )
       );
     }
@@ -454,7 +419,7 @@ function renderInlineMarkdown(
           key={`${keyPrefix}_code_${seq++}`}
           className={`px-1.5 py-0.5 rounded-md font-mono text-[12.5px] break-all whitespace-pre-wrap [overflow-wrap:anywhere] ${
             tone === "own"
-              ? "bg-black/22 text-white border border-white/15"
+              ? "bg-[var(--dl-text)]/[0.08] text-inherit border border-current/20"
               : "bg-[var(--dl-card)] text-[var(--dl-text)] border border-[var(--dl-border)]"
           }`}
         >
@@ -517,9 +482,8 @@ function renderInlineMarkdown(
       ...renderFormattedText(
         text.slice(lastIndex),
         `${keyPrefix}_end`,
-        tone,
-        mentions,
-        onMentionClick
+        options,
+        sourceStart + lastIndex
       )
     );
   }
@@ -527,9 +491,15 @@ function renderInlineMarkdown(
   return out;
 }
 
-function splitTableCells(rowLine: string): string[] {
-  const trimmed = rowLine.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((c) => c.trim());
+function splitTableCells(rowLine: string, rowStart = 0) {
+  const trimmed = rowLine.trim();
+  let offset = rowStart + rowLine.indexOf(trimmed) + Number(trimmed.startsWith("|"));
+  return trimmed.replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => {
+    const text = cell.trim();
+    const start = offset + cell.indexOf(text);
+    offset += cell.length + 1;
+    return { text, start };
+  });
 }
 
 function isGfmTableSeparator(line: string): boolean {
@@ -537,33 +507,47 @@ function isGfmTableSeparator(line: string): boolean {
   if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
   const cells = splitTableCells(trimmed);
   if (cells.length === 0) return false;
-  return cells.every((c) => /^:?-{3,}:?$/.test(c));
+  return cells.every((c) => /^:?-{3,}:?$/.test(c.text));
 }
 
 export function ChatMarkdown({
   text,
   tone = "peer",
   lane = "workspace",
-  mentions = [],
+  mentions,
   onMentionClick,
   className = "",
 }: {
   text: string;
   tone?: "own" | "peer";
   lane?: "workspace" | "direct";
-  mentions?: MarkdownMentionTarget[];
+  mentions?: ReceivedMention[];
   onMentionClick?: (userId: string, label: string) => void;
   className?: string;
 }) {
-  const normalized = text.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
+  // Keep offsets in the original UTF-16 source, including CRLF, while rendering normalized lines.
+  const starts: number[] = [];
+  let offset = 0;
+  const lines = text.split("\n").map((line, index, source) => {
+    starts.push(offset);
+    offset += line.length + 1;
+    return index < source.length - 1 && line.endsWith("\r") ? line.slice(0, -1) : line;
+  });
   const blocks: React.ReactNode[] = [];
-  const inlineOpts = { tone, lane, mentions, onMentionClick };
+  const targets = lane === "direct" ? [] : mentions ?? textBroadcasts(text);
+  const inlineOpts: InlineOptions = {
+    tone, lane, onMentionClick,
+    mentions: targets.length ? new Map(targets.map((target) => [target.start, target])) : undefined,
+  };
+  // Headings, blockquotes and list items remove a prefix from the trimmed line.
+  const renderBody = (body: string, key: string, line: number) =>
+    renderInlineMarkdown(body, key, inlineOpts, starts[line] + lines[line].trimEnd().length - body.length);
 
   let i = 0;
   let blockKey = 0;
 
   while (i < lines.length) {
+    const blockStart = i;
     const rawLine = lines[i];
     const trimmed = rawLine.trim();
 
@@ -601,7 +585,7 @@ export function ChatMarkdown({
       blocks.push(
         <hr
           key={`hr_${blockKey++}`}
-          className={tone === "own" ? "border-white/25 my-1.5" : "border-[var(--dl-border)] my-1.5"}
+          className={tone === "own" ? "border-current/30 my-1.5" : "border-[var(--dl-border)] my-1.5"}
         />
       );
       i++;
@@ -614,11 +598,11 @@ export function ChatMarkdown({
       i + 1 < lines.length &&
       isGfmTableSeparator(lines[i + 1])
     ) {
-      const headers = splitTableCells(rawLine);
+      const headers = splitTableCells(rawLine, starts[i]);
       i += 2;
-      const rows: string[][] = [];
+      const rows: ReturnType<typeof splitTableCells>[] = [];
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-        rows.push(splitTableCells(lines[i]));
+        rows.push(splitTableCells(lines[i], starts[i]));
         i++;
       }
       const tblKey = blockKey++;
@@ -627,7 +611,7 @@ export function ChatMarkdown({
           key={`tbl_${tblKey}`}
           onClick={(ev) => ev.stopPropagation()}
           className={`my-1.5 max-w-full overflow-x-auto rounded-xl border ${
-            tone === "own" ? "border-white/20 bg-black/15" : "border-[var(--dl-border)] bg-[var(--dl-card)]/50"
+            tone === "own" ? "border-current/25 bg-[var(--dl-text)]/[0.08]" : "border-[var(--dl-border)] bg-[var(--dl-card)]/50"
           }`}
         >
           <table className="min-w-full text-[12.5px] border-collapse">
@@ -635,13 +619,13 @@ export function ChatMarkdown({
               <tr
                 className={
                   tone === "own"
-                    ? "bg-black/20 border-b border-white/15"
+                    ? "bg-[var(--dl-text)]/[0.08] border-b border-current/20"
                     : "bg-[var(--dl-card)] border-b border-[var(--dl-border)]"
                 }
               >
                 {headers.map((h, hi) => (
                   <th key={hi} className="px-2.5 py-1.5 text-left font-semibold whitespace-nowrap">
-                    {renderInlineMarkdown(h, `th_${tblKey}_${hi}`, inlineOpts)}
+                    {renderInlineMarkdown(h.text, `th_${tblKey}_${hi}`, inlineOpts, h.start)}
                   </th>
                 ))}
               </tr>
@@ -652,13 +636,13 @@ export function ChatMarkdown({
                   key={ri}
                   className={
                     tone === "own"
-                      ? "border-b last:border-b-0 border-white/10"
+                      ? "border-b last:border-b-0 border-current/15"
                       : "border-b last:border-b-0 border-[var(--dl-border)]/60"
                   }
                 >
                   {headers.map((_, ci) => (
                     <td key={ci} className="px-2.5 py-1.5 align-top">
-                      {renderInlineMarkdown(row[ci] || "", `td_${tblKey}_${ri}_${ci}`, inlineOpts)}
+                      {row[ci] && renderInlineMarkdown(row[ci].text, `td_${tblKey}_${ri}_${ci}`, inlineOpts, row[ci].start)}
                     </td>
                   ))}
                 </tr>
@@ -683,7 +667,7 @@ export function ChatMarkdown({
       const hKey = blockKey++;
       blocks.push(
         <div key={`h_${hKey}`} className={`${sizeCls} leading-snug pt-0.5`}>
-          {renderInlineMarkdown(headingMatch[2], `h_${hKey}`, inlineOpts)}
+          {renderBody(headingMatch[2], `h_${hKey}`, blockStart)}
         </div>
       );
       i++;
@@ -703,14 +687,14 @@ export function ChatMarkdown({
           key={`q_${qKey}`}
           className={`my-1 pl-2.5 py-0.5 border-l-2 text-[13.5px] leading-[1.5] ${
             tone === "own"
-              ? "border-white/55 text-white/90"
+              ? "border-current/60 text-inherit"
               : "border-[var(--dl-accent)] text-[var(--dl-text-muted)]"
           }`}
         >
           {quoteLines.map((ql, qi) => (
             <React.Fragment key={qi}>
               {qi > 0 && <br />}
-              {renderInlineMarkdown(ql, `q_${qKey}_${qi}`, inlineOpts)}
+              {renderBody(ql, `q_${qKey}_${qi}`, blockStart + qi)}
             </React.Fragment>
           ))}
         </blockquote>
@@ -732,11 +716,11 @@ export function ChatMarkdown({
             <li key={idx} className="flex items-start gap-2 leading-[1.48]">
               <span
                 className={`mt-[7px] w-1.5 h-1.5 rounded-full shrink-0 ${
-                  tone === "own" ? "bg-white/85" : "bg-[var(--dl-accent)]"
+                  tone === "own" ? "bg-current" : "bg-[var(--dl-accent)]"
                 }`}
               />
               <span className="min-w-0 flex-1">
-                {renderInlineMarkdown(it, `ul_${ulKey}_${idx}`, inlineOpts)}
+                {renderBody(it, `ul_${ulKey}_${idx}`, blockStart + idx)}
               </span>
             </li>
           ))}
@@ -761,13 +745,13 @@ export function ChatMarkdown({
             <li key={idx} className="flex items-start gap-1.5 leading-[1.48]">
               <span
                 className={`font-mono text-[13px] font-semibold shrink-0 ${
-                  tone === "own" ? "text-white/90" : "text-[var(--dl-accent)]"
+                  tone === "own" ? "text-inherit" : "text-[var(--dl-accent)]"
                 }`}
               >
                 {it.num}.
               </span>
               <span className="min-w-0 flex-1">
-                {renderInlineMarkdown(it.body, `ol_${olKey}_${idx}`, inlineOpts)}
+                {renderBody(it.body, `ol_${olKey}_${idx}`, blockStart + idx)}
               </span>
             </li>
           ))}
@@ -801,12 +785,12 @@ export function ChatMarkdown({
     blocks.push(
       <div
         key={`p_${pKey}`}
-        className="leading-[1.48] whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+        className="leading-[1.55] whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
       >
         {paraLines.map((pl, pi) => (
           <React.Fragment key={pi}>
             {pi > 0 && "\n"}
-            {renderInlineMarkdown(pl, `p_${pKey}_${pi}`, inlineOpts)}
+            {renderInlineMarkdown(pl, `p_${pKey}_${pi}`, inlineOpts, starts[blockStart + pi])}
           </React.Fragment>
         ))}
       </div>
@@ -880,7 +864,7 @@ export function ExternalLinkGuardSheet() {
                 setPendingUrl(null);
                 nativeBridge.openExternalUrl(url);
               }}
-              className="py-3 rounded-2xl bg-[var(--dl-accent)] text-white font-semibold text-[14px] flex items-center justify-center gap-1.5 active:opacity-90"
+              className="py-3 rounded-2xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[14px] flex items-center justify-center gap-1.5 active:opacity-90"
             >
               <ExternalLink size={16} />
               <span>继续访问</span>

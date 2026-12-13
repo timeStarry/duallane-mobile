@@ -115,7 +115,7 @@ export function ContactsTab() {
             }}
             className="w-full rounded-2xl bg-[var(--dl-surface)] border border-[var(--dl-border)] px-4 py-3 flex items-center gap-3 active:bg-[var(--dl-card)]"
           >
-            <div className="w-10 h-10 rounded-xl bg-[var(--dl-accent)] text-white flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-[var(--dl-accent)] text-on-accent flex items-center justify-center shrink-0">
               <Bookmark size={19} />
             </div>
             <div className="flex-1 text-left">
@@ -315,7 +315,7 @@ export function ContactsTab() {
                 type="button"
                 disabled={savingRemark}
                 onClick={() => void handleSaveRemark()}
-                className="px-4 py-2 rounded-xl bg-[var(--dl-accent)] text-white text-[13px] font-semibold disabled:opacity-50"
+                className="px-4 py-2 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[13px] font-semibold disabled:opacity-50"
               >
                 {savingRemark ? "保存中…" : "保存"}
               </button>

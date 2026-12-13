@@ -24,6 +24,7 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicReference
 
 class NativeBridge(
     private val activity: MainActivity,
@@ -35,14 +36,20 @@ class NativeBridge(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pickedFiles = ConcurrentHashMap<String, PickedMediaEntry>()
+    private val exportDestination = AtomicReference<Pair<String, Uri>?>(null)
 
     @JavascriptInterface
     fun getBootstrapInfo(): String {
         val cfg = networkGateway.tokenVault.bundledConfig
         val ota = appUpdateManager.getActiveOtaState()
         return JSONObject().apply {
-            put("authenticated", networkGateway.tokenVault.isAuthenticated())
-            put("apiOrigin", networkGateway.tokenVault.getApiOrigin())
+            synchronized(networkGateway.tokenVault) {
+                val authenticated = networkGateway.tokenVault.isAuthenticated()
+                put("authenticated", authenticated)
+                if (authenticated) put("cacheSessionId", networkGateway.tokenVault.getCacheSessionId())
+                else if (networkGateway.tokenVault.hasLoginNotice()) put("loginNotice", true)
+                put("apiOrigin", networkGateway.tokenVault.getApiOrigin())
+            }
             put("appVersion", ota?.version ?: cfg.appVersion)
             put("nativeVersion", cfg.appVersion)
             put("versionCode", cfg.versionCode)
@@ -51,6 +58,11 @@ class NativeBridge(
             put("platform", "android")
             put("systemTheme", if (activity.isSystemDarkMode()) "dark" else "light")
         }.toString()
+    }
+
+    @JavascriptInterface
+    fun acknowledgeLoginNotice(expectedOrigin: String) {
+        networkGateway.tokenVault.acknowledgeLoginNotice(expectedOrigin)
     }
 
     @JavascriptInterface
@@ -82,11 +94,12 @@ class NativeBridge(
 
     @JavascriptInterface
     fun startGitHubOAuth(inviteCode: String) {
+        val session = networkGateway.tokenVault.captureSession()
         ioExecutor.execute {
             try {
-                val authUrl = networkGateway.startGitHubOAuth(inviteCode)
+                val authUrl = networkGateway.startGitHubOAuth(inviteCode, session)
                 mainHandler.post {
-                    activity.openOAuthCustomTab(authUrl)
+                    if (networkGateway.tokenVault.isCurrentSession(session)) activity.openOAuthCustomTab(authUrl)
                 }
             } catch (err: Throwable) {
                 emitOAuthResult(false, err.message ?: "启动 GitHub 登录失败")
@@ -96,9 +109,10 @@ class NativeBridge(
 
     @JavascriptInterface
     fun loginWithEmailCode(callId: String, email: String, challengeId: String, code: String) {
+        val session = networkGateway.tokenVault.captureSession()
         ioExecutor.execute {
             try {
-                val res = networkGateway.loginWithEmailCode(email, challengeId, code)
+                val res = networkGateway.loginWithEmailCode(email, challengeId, code, session)
                 PushKeepAliveService.syncServiceState(activity.applicationContext)
                 resolveCall(callId, true, res.toString())
             } catch (err: Throwable) {
@@ -110,9 +124,7 @@ class NativeBridge(
     @JavascriptInterface
     fun logout() {
         realtimeManager.shutdownOnLogout()
-        ioExecutor.execute {
-            networkGateway.logout()
-        }
+        networkGateway.logout(ioExecutor)
     }
 
     @JavascriptInterface
@@ -123,9 +135,10 @@ class NativeBridge(
         headersJson: String,
         bodyText: String,
     ) {
+        val session = networkGateway.tokenVault.captureSession()
         ioExecutor.execute {
             try {
-                val result = networkGateway.executeApiCall(method, path, headersJson, bodyText)
+                val result = networkGateway.executeApiCall(method, path, headersJson, bodyText, session)
                 resolveCall(callId, true, result.toString())
             } catch (err: Throwable) {
                 resolveCall(callId, false, err.message ?: "网络请求失败")
@@ -135,13 +148,14 @@ class NativeBridge(
 
     @JavascriptInterface
     fun pickMedia(callId: String, mode: String, multiple: Boolean) {
+        val selectedBy = networkGateway.tokenVault.captureSession()
         mainHandler.post {
             activity.launchMediaPicker(mode, multiple) { uris ->
                 ioExecutor.execute {
                     try {
                         val arr = JSONArray()
                         for (uri in uris) {
-                            val entry = registerPickedUri(uri)
+                            val entry = registerPickedUri(uri, selectedBy)
                             val obj = JSONObject().apply {
                                 put("id", entry.id)
                                 put("name", entry.name)
@@ -164,11 +178,12 @@ class NativeBridge(
 
     @JavascriptInterface
     fun uploadConversationFile(callId: String, conversationId: String, pickedFileId: String) {
+        val session = networkGateway.tokenVault.captureSession()
         ioExecutor.execute {
             try {
                 val entry = pickedFiles[pickedFileId]
                     ?: throw IllegalStateException("未找到待上传文件，请重新选择")
-                val res = networkGateway.uploadConversationFile(conversationId, entry)
+                val res = networkGateway.uploadConversationFile(conversationId, entry, session)
                 resolveCall(callId, true, res.toString())
             } catch (err: Throwable) {
                 resolveCall(callId, false, err.message ?: "文件上传失败")
@@ -183,11 +198,13 @@ class NativeBridge(
         fileName: String,
         content: String,
     ) {
+        val session = networkGateway.tokenVault.captureSession()
         ioExecutor.execute {
             try {
                 val cleanName = fileName.trim().ifBlank { "pasted.txt" }
                 val bytes = content.toByteArray(Charsets.UTF_8)
                 val res = networkGateway.uploadConversationBytes(
+                    session = session,
                     conversationId = conversationId,
                     fileName = cleanName,
                     mimeType = "text/plain; charset=utf-8",
@@ -207,11 +224,12 @@ class NativeBridge(
         collectionId: String,
         addToLibrary: Boolean,
     ) {
+        val session = networkGateway.tokenVault.captureSession()
         ioExecutor.execute {
             try {
                 val entry = pickedFiles[pickedFileId]
                     ?: throw IllegalStateException("未找到待上传贴纸图片")
-                val res = networkGateway.uploadCustomEmote(entry, collectionId, addToLibrary)
+                val res = networkGateway.uploadCustomEmote(entry, collectionId, addToLibrary, session)
                 resolveCall(callId, true, res.toString())
             } catch (err: Throwable) {
                 resolveCall(callId, false, err.message ?: "贴纸上传失败")
@@ -221,14 +239,103 @@ class NativeBridge(
 
     @JavascriptInterface
     fun uploadBinaryAvatar(callId: String, targetPath: String, pickedFileId: String) {
+        val session = networkGateway.tokenVault.captureSession()
         ioExecutor.execute {
             try {
                 val entry = pickedFiles[pickedFileId]
                     ?: throw IllegalStateException("未找到头像图片")
-                val res = networkGateway.uploadBinaryAvatar(targetPath, entry)
+                val res = networkGateway.uploadBinaryAvatar(targetPath, entry, session)
                 resolveCall(callId, true, res.toString())
             } catch (err: Throwable) {
                 resolveCall(callId, false, err.message ?: "头像上传失败")
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun releasePickedFile(pickedFileId: String) {
+        pickedFiles.remove(pickedFileId)
+    }
+
+    @JavascriptInterface
+    fun saveWorkspaceAttachment(callId: String, attachmentId: String, fileName: String) {
+        val session = networkGateway.tokenVault.captureSession()
+        if (session.sessionId == null) {
+            resolveCall(callId, false, "请先登录共享空间")
+            return
+        }
+        if (workspaceDownloadPath(attachmentId) == null) {
+            resolveCall(callId, false, "附件标识无效，请重新打开消息")
+            return
+        }
+        mainHandler.post {
+            try {
+                activity.chooseExportDestination(fileName.ifBlank { "共享空间附件" }) { uri ->
+                    if (uri == null) {
+                        resolveCall(callId, true, """{"saved":false}""")
+                    } else {
+                        ioExecutor.execute {
+                            try {
+                                networkGateway.saveWorkspaceAttachment(attachmentId, uri, session)
+                                resolveCall(callId, true, """{"saved":true}""")
+                            } catch (err: WorkspaceExportFailure) {
+                                resolveCall(callId, false, err.userMessage)
+                            } catch (_: Exception) {
+                                val message = if (!networkGateway.tokenVault.isCurrentSession(session)) {
+                                    "登录状态已改变，请重新打开附件"
+                                } else {
+                                    "保存失败，请检查网络和存储空间后重试"
+                                }
+                                resolveCall(callId, false, message)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                resolveCall(callId, false, "暂时无法选择保存位置，请稍后重试")
+            }
+        }
+    }
+
+    // Do not hand a content URI to the WebView or accept one from it. Only
+    // a one-use handle to the user's current document selection is valid.
+    @JavascriptInterface
+    fun choosePrivateFileDestination(callId: String, fileName: String) {
+        mainHandler.post {
+            try {
+                activity.chooseExportDestination(fileName) { uri ->
+                    val handle = if (uri == null) "" else UUID.randomUUID().toString()
+                    if (uri != null) exportDestination.set(handle to uri)
+                    resolveCall(callId, true, JSONObject().put("handle", handle).toString())
+                }
+            } catch (_: Exception) {
+                resolveCall(callId, false, "无法打开保存位置")
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun finishPrivateFileExport(callId: String, handle: String, base64: String?) {
+        val target = exportDestination.get()
+        if (target == null || target.first != handle || !exportDestination.compareAndSet(target, null)) {
+            resolveCall(callId, false, "保存位置已失效")
+            return
+        }
+        if (base64 == null) {
+            resolveCall(callId, true, """{"saved":false}""")
+            return
+        }
+        ioExecutor.execute {
+            try {
+                require(base64.length <= PRIVATE_FILE_MAX_BASE64)
+                val bytes = Base64.decode(base64, Base64.NO_WRAP)
+                require(bytes.size <= PRIVATE_FILE_MAX_BYTES)
+                val output = activity.contentResolver.openOutputStream(target.second, "wt")
+                    ?: throw IllegalStateException()
+                output.use { it.write(bytes) }
+                resolveCall(callId, true, """{"saved":true}""")
+            } catch (_: Exception) {
+                resolveCall(callId, false, "无法保存直连文件")
             }
         }
     }
@@ -283,6 +390,7 @@ class NativeBridge(
         return JSONObject().apply {
             put("keepAliveEnabled", networkGateway.tokenVault.isKeepAliveEnabled())
             put("notificationsGranted", activity.isNotificationsGranted())
+            put("notificationSettingsOnly", activity.notificationSettingsOnly())
             put("ignoringBatteryOptimizations", activity.isIgnoringBatteryOptimizations())
         }.toString()
     }
@@ -350,6 +458,11 @@ class NativeBridge(
             }
             activity.startActivity(Intent.createChooser(sendIntent, title.ifBlank { "分享" }))
         }
+    }
+
+    @JavascriptInterface
+    fun dismissTextSelection() {
+        activity.dismissWebSelection()
     }
 
     @JavascriptInterface
@@ -498,7 +611,7 @@ class NativeBridge(
         }
     }
 
-    private fun registerPickedUri(uri: Uri): PickedMediaEntry {
+    private fun registerPickedUri(uri: Uri, selectedBy: NativeRequestSession): PickedMediaEntry {
         val resolver = activity.contentResolver
         var fileName = "attachment"
         var byteSize = 0L
@@ -518,6 +631,7 @@ class NativeBridge(
         val mime = resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
         val id = "pf_${UUID.randomUUID()}"
         val entry = PickedMediaEntry(
+            selectedBy = selectedBy,
             id = id,
             uri = uri,
             name = fileName,

@@ -1,3 +1,4 @@
+import { isPreviewableImageMimeType } from "@/shared/workspace-image";
 import { beginMobileWrite } from "@/shared/activity";
 import { isNativeBusinessPath, nativeUpgradeRequired, NATIVE_POLICY_REFRESH, NATIVE_UPGRADE_CODE, NATIVE_VERSION_HEADER, readNativeUpgradePolicy, recordNativeUpgradeResponse } from "@/shared/native-upgrade";
 
@@ -18,6 +19,8 @@ export interface PickedNativeFile {
 
 export interface NativeSessionSnapshot {
   authenticated: boolean;
+  loginNotice?: boolean;
+  cacheSessionId?: string;
   apiOrigin: string;
   appVersion: string;
   nativeVersion?: string;
@@ -39,10 +42,12 @@ export interface NativeUpdateProgressEvent {
 export interface BackgroundPushStatus {
   keepAliveEnabled: boolean;
   notificationsGranted: boolean;
+  notificationSettingsOnly?: boolean;
   ignoringBatteryOptimizations: boolean;
 }
 
 export interface NotificationContextPayload {
+  cacheSessionId?: string;
   currentUserId: string;
   currentUserDisplayName: string;
   muteMap: Record<string, "all" | "mentions" | "muted">;
@@ -53,6 +58,7 @@ export interface NotificationContextPayload {
 
 interface RawAndroidBridge {
   getBootstrapInfo(): string;
+  acknowledgeLoginNotice?(expectedOrigin: string): void;
   setApiOrigin(origin: string): string;
   startGitHubOAuth(inviteCode: string): void;
   loginWithEmailCode(callId: string, email: string, challengeId: string, code: string): void;
@@ -69,6 +75,10 @@ interface RawAndroidBridge {
   uploadCustomEmote(callId: string, pickedFileId: string, collectionId: string, addToLibrary: boolean): void;
   uploadBinaryAvatar(callId: string, targetPath: string, pickedFileId: string): void;
   readPickedFileBase64(callId: string, pickedFileId: string): void;
+  releasePickedFile?(pickedFileId: string): void;
+  saveWorkspaceAttachment?(callId: string, attachmentId: string, fileName: string): void;
+  choosePrivateFileDestination?(callId: string, fileName: string): void;
+  finishPrivateFileExport?(callId: string, handle: string, base64: string | null): void;
   wsConnect(socketId: string, path: string, authenticated: boolean): void;
   wsSend(socketId: string, data: string): void;
   wsClose(socketId: string): void;
@@ -80,6 +90,7 @@ interface RawAndroidBridge {
   requestNotificationPermission?(): void;
   haptic(kind: "light" | "medium" | "heavy" | "selection"): void;
   shareText(title: string, text: string): void;
+  dismissTextSelection?(): void;
   copyText(text: string): void;
   openExternalUrl(url: string): void;
   syncSystemBars(mode: "light" | "dark", bgHex: string): void;
@@ -104,7 +115,7 @@ declare global {
   interface Window {
     DualLaneNative?: RawAndroidBridge;
     __duallaneResolveCall?: (callId: string, ok: boolean, payloadJson: string) => void;
-    __duallaneOnWsEvent?: (socketId: string, eventType: "open" | "message" | "close" | "error", payload: string) => void;
+    __duallaneOnWsEvent?: (socketId: string, eventType: "open" | "message" | "close" | "error" | "session.expired", payload: string) => void;
     __duallaneOnOAuthResult?: (ok: boolean, errorMsg: string) => void;
     __duallaneOnDeepLink?: (url: string) => void;
     __duallaneOnBackPressed?: () => void;
@@ -134,6 +145,8 @@ const browserSockets = new Map<string, WebSocket>();
 const browserPickedFiles = new Map<string, File>();
 
 let oauthListeners: Array<(res: { ok: boolean; error?: string }) => void> = [];
+const sessionExpiredListeners = new Set<(session: NativeSessionSnapshot) => void>();
+let initialLink: { url: string; origin: string; login?: string } | undefined;
 let deepLinkListeners: Array<(url: string) => void> = [];
 let systemThemeListeners: Array<(mode: "light" | "dark") => void> = [];
 let updateProgressListeners: Array<(ev: NativeUpdateProgressEvent) => void> = [];
@@ -162,6 +175,17 @@ function ensureGlobalCallbacks() {
 
   if (!window.__duallaneOnWsEvent) {
     window.__duallaneOnWsEvent = (socketId, eventType, payload) => {
+      if (eventType === "session.expired") {
+        try {
+          const { apiOrigin, cacheSessionId } = JSON.parse(payload);
+          if (typeof apiOrigin !== "string" || typeof cacheSessionId !== "string" || !cacheSessionId) return;
+          const current = nativeBridge.getSessionSnapshot();
+          checkNativeSessionAfterFailure({ ...current, apiOrigin, cacheSessionId }, current);
+        } catch {
+          // A malformed notification is not proof of expiry.
+        }
+        return;
+      }
       const listener = wsListeners.get(socketId);
       if (!listener) return;
       if (eventType === "open") listener.onOpen?.();
@@ -186,6 +210,12 @@ function ensureGlobalCallbacks() {
 
   if (!window.__duallaneOnDeepLink) {
     window.__duallaneOnDeepLink = (url) => {
+      if (!deepLinkListeners.length) {
+        // onPageFinished may run before React has installed its listener.
+        const session = nativeBridge.getSessionSnapshot();
+        initialLink = { url, origin: session.apiOrigin, login: session.cacheSessionId };
+        return;
+      }
       for (const cb of deepLinkListeners) {
         cb(url);
       }
@@ -244,13 +274,27 @@ function nextCallId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function checkNativeSessionAfterFailure(before: NativeSessionSnapshot, current = nativeBridge.getSessionSnapshot()): void {
+  // A business denial or a network failure alone never signs anyone out.
+  // A failed bridge read has versionCode 0 and is not proof of expiry.
+  if (current.authenticated || current.apiOrigin !== before.apiOrigin || !current.versionCode) return;
+  for (const listener of sessionExpiredListeners) listener(before);
+}
+
 async function invokeNativeWrite<T>(fn: (callId: string) => void): Promise<T> {
   const snapshot = nativeBridge.getSessionSnapshot();
   if (nativeUpgradeRequired(snapshot.versionCode, readNativeUpgradePolicy(snapshot.apiOrigin))) {
     throw new Error("请安装新版 DualLane 后继续使用");
   }
   const release = beginMobileWrite();
-  try { return await invokeNativeAsync<T>(fn); } finally { release(); }
+  try {
+    return await invokeNativeAsync<T>(fn);
+  } catch (error) {
+    checkNativeSessionAfterFailure(snapshot);
+    throw error;
+  } finally {
+    release();
+  }
 }
 
 function invokeNativeAsync<T>(fn: (callId: string) => void): Promise<T> {
@@ -270,9 +314,26 @@ function invokeNativeAsync<T>(fn: (callId: string) => void): Promise<T> {
   });
 }
 
+function suggestedFileName(raw: string, fallback: string): string {
+  return (raw.split(/[/\\]/).pop() || "")
+    .replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/^[. ]+|[. ]+$/g, "").slice(0, 120) || fallback;
+}
+
 const DEFAULT_ORIGIN = "https://duallane.tsio.top";
 const BROWSER_ORIGIN_KEY = "duallane:mobile:api-origin";
 const BROWSER_KEEPALIVE_KEY = "duallane:mobile:keepalive-enabled";
+
+export function canonicalServerOrigin(raw: string): string | null {
+  try {
+    const address = new URL(raw.trim());
+    if (address.username || address.password || address.search || address.hash || address.pathname.replace(/\/+$/, "")) return null;
+    const local = ["127.0.0.1", "localhost", "10.0.2.2"].includes(address.hostname);
+    if (address.protocol !== "https:" && !(local && address.protocol === "http:")) return null;
+    return address.origin;
+  } catch {
+    return null;
+  }
+}
 
 export const nativeBridge = {
   isNativeAndroid(): boolean {
@@ -285,6 +346,8 @@ export const nativeBridge = {
         const raw = JSON.parse(window.DualLaneNative.getBootstrapInfo()) as Partial<NativeSessionSnapshot>;
         return {
           authenticated: Boolean(raw.authenticated),
+          ...(raw.authenticated === false && raw.loginNotice === true && { loginNotice: true }),
+          cacheSessionId: typeof raw.cacheSessionId === "string" ? raw.cacheSessionId.trim() || undefined : undefined,
           apiOrigin: raw.apiOrigin || DEFAULT_ORIGIN,
           appVersion: raw.appVersion || "未知",
           nativeVersion: raw.nativeVersion || (!raw.otaActive ? raw.appVersion : "") || "未知",
@@ -306,27 +369,26 @@ export const nativeBridge = {
     return {
       authenticated: false,
       apiOrigin: storedOrigin || DEFAULT_ORIGIN,
-      appVersion: this.isNativeAndroid() ? "未知" : "1.1.0",
-      nativeVersion: this.isNativeAndroid() ? "未知" : "1.1.0",
-      versionCode: this.isNativeAndroid() ? 0 : 10100,
+      appVersion: this.isNativeAndroid() ? "未知" : "1.2.0",
+      nativeVersion: this.isNativeAndroid() ? "未知" : "1.2.0",
+      versionCode: this.isNativeAndroid() ? 0 : 10200,
       otaActive: false,
       platform: this.isNativeAndroid() ? "android" : "web",
     };
   },
 
-  setApiOrigin(origin: string): { ok: boolean; apiOrigin?: string; error?: string } {
-    const trimmed = origin.trim().replace(/\/+$/, "");
+  acknowledgeLoginNotice(expectedOrigin: string): void {
+    if (typeof window === "undefined") return;
     try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol !== "https:" && parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
-        return { ok: false, error: "服务地址必须使用 HTTPS 协议" };
-      }
-      if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
-        return { ok: false, error: "请输入纯域名根地址（不含路径或参数）" };
-      }
+      window.DualLaneNative?.acknowledgeLoginNotice?.(expectedOrigin);
     } catch {
-      return { ok: false, error: "服务地址格式无效" };
+      // A host without a working acknowledgement must still allow sign-in.
     }
+  },
+
+  setApiOrigin(origin: string): { ok: boolean; apiOrigin?: string; error?: string } {
+    const trimmed = canonicalServerOrigin(origin);
+    if (!trimmed) return { ok: false, error: "请输入 HTTPS 服务器根地址，不含账号、路径或参数" };
     if (this.isNativeAndroid() && window.DualLaneNative) {
       try {
         const res = JSON.parse(window.DualLaneNative.setApiOrigin(trimmed)) as {
@@ -423,15 +485,16 @@ export const nativeBridge = {
       if (isNativeBusinessPath(path) && nativeUpgradeRequired(snapshot.versionCode, policy)) {
         return { status: 426, ok: false, bodyText: JSON.stringify({ error: { code: NATIVE_UPGRADE_CODE, message: "请安装新版 DualLane 后继续使用", ...policy } }) };
       }
-      const response = await invokeNativeAsync<NativeHttpResponse>((callId) => {
-        window.DualLaneNative!.httpRequest(
-          callId,
-          method.toUpperCase(),
-          path,
-          JSON.stringify(headers),
-          bodyText
-        );
-      });
+      let response: NativeHttpResponse;
+      try {
+        response = await invokeNativeAsync<NativeHttpResponse>((callId) => {
+          window.DualLaneNative!.httpRequest(callId, method.toUpperCase(), path, JSON.stringify(headers), bodyText);
+        });
+      } catch (error) {
+        if (isNativeBusinessPath(path)) checkNativeSessionAfterFailure(snapshot);
+        throw error;
+      }
+      if (response.status === 401 && isNativeBusinessPath(path)) checkNativeSessionAfterFailure(snapshot);
       if (path.startsWith("/api/") && response.status === 426) recordNativeUpgradeResponse(snapshot.apiOrigin, response.bodyText);
       return response;
     }
@@ -475,7 +538,7 @@ export const nativeBridge = {
             name: f.name,
             mimeType: f.type || "application/octet-stream",
             size: f.size,
-            previewDataUrl: f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined,
+            previewDataUrl: isPreviewableImageMimeType(f.type) ? URL.createObjectURL(f) : undefined,
           };
         });
         resolve(picked);
@@ -537,7 +600,7 @@ export const nativeBridge = {
     };
     const att = done.attachment || reserved.attachment!;
     const downloadUrl = `/api/workspace/files/${encodeURIComponent(att.id)}/download`;
-    const previewUrl = att.mimeType.startsWith("image/")
+    const previewUrl = isPreviewableImageMimeType(att.mimeType)
       ? `/api/workspace/files/${encodeURIComponent(att.id)}/preview`
       : downloadUrl;
     return {
@@ -674,6 +737,80 @@ export const nativeBridge = {
     return (await res.json()) as Record<string, unknown>;
   },
 
+  releasePickedFile(file: PickedNativeFile): void {
+    browserPickedFiles.delete(file.id);
+    if (file.previewDataUrl?.startsWith("blob:")) URL.revokeObjectURL(file.previewDataUrl);
+    window.DualLaneNative?.releasePickedFile?.(file.id);
+  },
+
+  async saveWorkspaceAttachment(attachmentId: string, fileName: string): Promise<boolean> {
+    if (!attachmentId || /[^A-Za-z0-9_-]/.test(attachmentId)) throw new Error("附件标识无效，请重新打开消息");
+    const name = suggestedFileName(fileName, "共享空间附件");
+    const android = window.DualLaneNative;
+    if (!android) {
+      const link = document.createElement("a");
+      link.href = "/api/workspace/files/" + attachmentId + "/download";
+      link.download = name;
+      link.referrerPolicy = "no-referrer";
+      link.click();
+      return true;
+    }
+    if (!android.saveWorkspaceAttachment) throw new Error("请更新 Android 安装包以保存共享空间附件");
+    const result = await invokeNativeWrite<{ saved: boolean }>((callId) => {
+      android.saveWorkspaceAttachment!(callId, attachmentId, name);
+    });
+    if (typeof result.saved !== "boolean") throw new Error("文件保存状态未知，请检查所选位置");
+    return result.saved;
+  },
+
+  canSavePrivateFile(): boolean {
+    const android = window.DualLaneNative;
+    return !android || Boolean(android.choosePrivateFileDestination && android.finishPrivateFileExport);
+  },
+
+  async savePrivateFile(blobUrl: string, fileName: string, isCurrent: () => boolean): Promise<boolean> {
+    if (!blobUrl.startsWith("blob:") || !isCurrent()) return false;
+    if (!this.canSavePrivateFile()) throw new Error("请更新安装包以保存直连文件");
+    const name = suggestedFileName(fileName, "直连文件");
+    const android = window.DualLaneNative;
+    if (!android) {
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = name;
+      link.click();
+      return true;
+    }
+
+    const release = beginMobileWrite();
+    try {
+      const { handle } = await invokeNativeAsync<{ handle: string }>((id) => {
+        android.choosePrivateFileDestination!(id, name);
+      });
+      if (!handle) return false;
+      let base64: string | null = null;
+      try {
+        // Load only this room's in-memory Blob, after the destination is chosen.
+        if (isCurrent()) {
+          const blob = await (await fetch(blobUrl)).blob();
+          if (blob.size > 8 * 1024 * 1024) throw new Error("文件大小超过直连限制");
+          base64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result).split(",")[1]);
+            reader.onerror = () => reject(new Error("无法读取直连文件"));
+            reader.readAsDataURL(blob);
+          });
+        }
+      } finally {
+        // Consume the native handle even if the room changed or reading failed.
+        const data = isCurrent() ? base64 : null;
+        await invokeNativeAsync((id) => android.finishPrivateFileExport!(id, handle, data));
+      }
+      return base64 !== null && isCurrent();
+    } finally {
+      release();
+    }
+  },
+
   async readPickedFileBytes(pickedFileId: string): Promise<Uint8Array> {
     if (this.isNativeAndroid() && window.DualLaneNative) {
       const res = await invokeNativeAsync<{ base64: string }>((callId) => {
@@ -697,6 +834,16 @@ export const nativeBridge = {
     const snapshot = this.getSessionSnapshot();
     if (this.isNativeAndroid() && isNativeBusinessPath(path) && nativeUpgradeRequired(snapshot.versionCode, readNativeUpgradePolicy(snapshot.apiOrigin))) {
       queueMicrotask(() => listener.onError?.(NATIVE_UPGRADE_CODE));
+      return { send: () => {}, close: () => {} };
+    }
+    if (authenticated && this.isNativeAndroid() && isNativeBusinessPath(path) &&
+        !snapshot.authenticated && snapshot.versionCode > 0) {
+      // A native refresh can finish after the old socket has already closed.
+      // Do not open another socket or race the caller assigning its handle.
+      queueMicrotask(() => {
+        checkNativeSessionAfterFailure(snapshot);
+        listener.onClose?.();
+      });
       return { send: () => {}, close: () => {} };
     }
     ensureGlobalCallbacks();
@@ -767,6 +914,10 @@ export const nativeBridge = {
     }
   },
 
+  dismissTextSelection(): void {
+    if (this.isNativeAndroid()) window.DualLaneNative?.dismissTextSelection?.();
+  },
+
   copyText(text: string): void {
     if (this.isNativeAndroid() && window.DualLaneNative) {
       window.DualLaneNative.copyText(text);
@@ -822,6 +973,7 @@ export const nativeBridge = {
         return {
           keepAliveEnabled: parsed.keepAliveEnabled !== false,
           notificationsGranted: Boolean(parsed.notificationsGranted),
+          notificationSettingsOnly: Boolean(parsed.notificationSettingsOnly),
           ignoringBatteryOptimizations: Boolean(parsed.ignoringBatteryOptimizations),
         };
       } catch {
@@ -848,6 +1000,7 @@ export const nativeBridge = {
         return {
           keepAliveEnabled: parsed.keepAliveEnabled ?? enabled,
           notificationsGranted: Boolean(parsed.notificationsGranted),
+          notificationSettingsOnly: Boolean(parsed.notificationSettingsOnly),
           ignoringBatteryOptimizations: Boolean(parsed.ignoringBatteryOptimizations),
         };
       } catch {
@@ -869,13 +1022,13 @@ export const nativeBridge = {
     }
   },
 
-  requestNotificationPermission(): void {
+  async requestNotificationPermission(): Promise<void> {
     if (this.isNativeAndroid() && window.DualLaneNative?.requestNotificationPermission) {
       window.DualLaneNative.requestNotificationPermission();
       return;
     }
     if (typeof Notification !== "undefined" && Notification.requestPermission) {
-      void Notification.requestPermission();
+      await Notification.requestPermission();
     }
   },
 
@@ -994,8 +1147,19 @@ export const nativeBridge = {
     };
   },
 
+  onSessionExpired(cb: (before: NativeSessionSnapshot) => void): () => void {
+    sessionExpiredListeners.add(cb);
+    return () => { sessionExpiredListeners.delete(cb); };
+  },
+
   onDeepLink(cb: (url: string) => void): () => void {
     deepLinkListeners.push(cb);
+    const pending = initialLink;
+    initialLink = undefined;
+    if (pending) {
+      const session = this.getSessionSnapshot();
+      if (session.apiOrigin === pending.origin && session.cacheSessionId === pending.login) cb(pending.url);
+    }
     return () => {
       deepLinkListeners = deepLinkListeners.filter((x) => x !== cb);
     };

@@ -130,11 +130,15 @@ export async function generateRoomKeyString(): Promise<string> {
   return toBase64Url(raw);
 }
 
+export function isValidRoomKey(value: string): boolean {
+  // Preserve older 128/192-bit invitations as well as new 256-bit ones.
+  if (![22, 32, 43].includes(value.length) || !/^[A-Za-z0-9_-]+$/.test(value)) return false;
+  return toBase64Url(fromBase64Url(value)) === value;
+}
+
 export async function deriveAesKey(keyStr: string): Promise<{ key: CryptoKey; fingerprint: string }> {
+  if (!isValidRoomKey(keyStr)) throw new Error("无效的端到端加密密钥");
   const raw = fromBase64Url(keyStr);
-  if (raw.byteLength !== 16 && raw.byteLength !== 24 && raw.byteLength !== 32) {
-    throw new Error("无效的端到端加密密钥长度");
-  }
   const buf = new ArrayBuffer(raw.byteLength);
   new Uint8Array(buf).set(raw);
   const key = await crypto.subtle.importKey("raw", buf, { name: "AES-GCM" }, false, [
@@ -177,26 +181,36 @@ export async function decryptP2PBytes(
   return new TextDecoder().decode(plain);
 }
 
-export function parseP2PInviteInput(input: string): { roomId: string; keyStr: string } | null {
+export function inspectP2PInvite(input: string): { roomId: string; keyStr: string } | "invalid" | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
   try {
-    const url = trimmed.startsWith("http") || trimmed.startsWith("com.timestarry.duallane://")
-      ? new URL(trimmed)
-      : new URL(trimmed, "https://duallane.tsio.top");
-    const pathTarget = url.protocol === "com.timestarry.duallane:"
-      ? `/${url.host}${url.pathname}`
-      : url.pathname;
-    const match = pathTarget.match(/\/(?:direct|r)\/([A-Za-z0-9_-]+)/);
-    if (!match) return null;
-    const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""));
-    const searchParams = url.searchParams;
-    const keyStr = (hashParams.get("k") || searchParams.get("k") || "").trim();
-    if (!keyStr) return null;
+    const url = new URL(trimmed, "https://duallane.tsio.top");
+    const [keyStr, extra] = new URLSearchParams(url.hash.slice(1)).getAll("k");
+    const appScheme = url.protocol === "com.timestarry.duallane:";
+    if (!appScheme && url.protocol !== "https:" && url.protocol !== "http:") {
+      return keyStr !== undefined ? "invalid" : null;
+    }
+    // WebView 122 puts //direct/id in pathname, while newer engines expose
+    // "direct" as the host. Check the original app route before folding it.
+    const route = appScheme ? trimmed.slice(url.protocol.length).split(/[?#]/, 1)[0] : url.pathname;
+    const match = appScheme
+      ? route.match(/^\/\/(?:direct|r)\/([A-Za-z0-9_-]+)\/?$/)
+      : route.match(/^\/(?:direct|r)\/([A-Za-z0-9_-]+)\/?$/);
+    if (!match) {
+      // A broken direct invite must never fall through to Workspace query actions.
+      return keyStr !== undefined || /^[/\\]*(?:direct|r)(?:[/\\]|$)/i.test(route) ? "invalid" : null;
+    }
+    if (!keyStr || extra !== undefined) return "invalid";
     return { roomId: match[1], keyStr };
   } catch {
     return null;
   }
+}
+
+export function parseP2PInviteInput(input: string): { roomId: string; keyStr: string } | null {
+  const invite = inspectP2PInvite(input);
+  return invite === "invalid" ? null : invite;
 }
 
 export function buildP2PShareUrl(roomId: string, keyStr: string): string {
@@ -229,6 +243,7 @@ export async function createRemoteP2PRoom(): Promise<CreatedP2PRoomResponse> {
 }
 
 export interface P2PRoomTransportCallbacks {
+  onPeerChanged?: () => void;
   onPresenceChange: (update: {
     status: P2PPeerPresenceStatus;
     connectedPeers: number;
@@ -304,10 +319,11 @@ function parseEnvelope(rawPlaintext: string): P2PDataEnvelope | null {
       typeof obj.fileName === "string" &&
       typeof obj.mimeType === "string" &&
       typeof obj.byteSize === "number" &&
+      Number.isSafeInteger(obj.byteSize) &&
       obj.byteSize >= 0 &&
       obj.byteSize <= P2P_MAX_FILE_BYTES &&
       typeof obj.totalChunks === "number" &&
-      obj.totalChunks >= 0 &&
+      obj.totalChunks === Math.ceil(obj.byteSize / P2P_FILE_CHUNK_BYTES) &&
       typeof obj.at === "string"
     ) {
       return {
@@ -326,6 +342,7 @@ function parseEnvelope(rawPlaintext: string): P2PDataEnvelope | null {
       obj.kind === "file-chunk" &&
       typeof obj.id === "string" &&
       typeof obj.index === "number" &&
+      Number.isSafeInteger(obj.index) &&
       obj.index >= 0 &&
       typeof obj.data === "string"
     ) {
@@ -355,6 +372,8 @@ export function connectP2PRoomTransport(
 ): P2PRoomTransport {
   let socketOpen = false;
   let selfPeerId = "";
+  let remoteId = "";
+  let peerGeneration = 0;
   let closedIntentionally = false;
   let terminalRoomError = false;
   let incomingChain = Promise.resolve();
@@ -377,10 +396,10 @@ export function connectP2PRoomTransport(
 
   let socketHandle: { send: (data: string) => void; close: () => void } | null = null;
 
-  const sendEncryptedEnvelope = async (envelope: P2PDataEnvelope): Promise<boolean> => {
-    if (!socketOpen || !socketHandle) return false;
+  const sendEncryptedEnvelope = async (envelope: P2PDataEnvelope, peer = peerGeneration): Promise<boolean> => {
+    if (!socketOpen || !socketHandle || peer !== peerGeneration) return false;
     const { nonce, ciphertext } = await encryptP2PBytes(aesKey, JSON.stringify(envelope));
-    if (!socketOpen || !socketHandle) return false;
+    if (!socketOpen || !socketHandle || peer !== peerGeneration) return false;
     socketHandle.send(
       JSON.stringify({
         type: "secure",
@@ -419,7 +438,7 @@ export function connectP2PRoomTransport(
         blobUrl,
       },
     });
-    void sendEncryptedEnvelope({ kind: "chat-ack", messageId: transferId });
+    void sendEncryptedEnvelope({ kind: "chat-ack", messageId: transferId }).catch(() => {});
   };
 
   const applyPeerList = (rawPeers: unknown) => {
@@ -432,6 +451,13 @@ export function connectP2PRoomTransport(
       )
       .filter(Boolean);
     const total = Math.max(1, peerIds.length);
+    const nextRemote = peerIds.find((id) => id !== selfPeerId) || "";
+    if (remoteId !== nextRemote) {
+      peerGeneration++;
+      incomingFiles.clear();
+      if (remoteId) callbacks.onPeerChanged?.();
+      remoteId = nextRemote;
+    }
     const remote = selfPeerId
       ? peerIds.filter((id) => id !== selfPeerId).length
       : Math.max(0, peerIds.length - 1);
@@ -447,6 +473,7 @@ export function connectP2PRoomTransport(
     false,
     {
       onOpen: () => {
+        if (closedIntentionally) return;
         socketOpen = true;
         if (!selfPeerId) {
           callbacks.onPresenceChange({
@@ -457,6 +484,7 @@ export function connectP2PRoomTransport(
         }
       },
       onMessage: (rawText) => {
+        if (closedIntentionally) return;
         let frame: Record<string, unknown>;
         try {
           frame = JSON.parse(rawText) as Record<string, unknown>;
@@ -507,20 +535,23 @@ export function connectP2PRoomTransport(
         ) {
           const nonce = frame.nonce;
           const ciphertext = frame.ciphertext;
+          const peer = peerGeneration;
           incomingChain = incomingChain
             .then(async () => {
+              if (closedIntentionally || peer !== peerGeneration) return;
               let decrypted: string;
               try {
                 decrypted = await decryptP2PBytes(aesKey, nonce, ciphertext);
               } catch {
-                callbacks.onKeyMismatch();
+                if (!closedIntentionally && peer === peerGeneration) callbacks.onKeyMismatch();
                 return;
               }
+              if (closedIntentionally || peer !== peerGeneration) return;
               const parsed = parseEnvelope(decrypted);
               if (!parsed) return;
               if (parsed.kind === "chat") {
                 callbacks.onIncomingChat(parsed);
-                void sendEncryptedEnvelope({ kind: "chat-ack", messageId: parsed.id });
+                void sendEncryptedEnvelope({ kind: "chat-ack", messageId: parsed.id }, peer).catch(() => {});
               } else if (parsed.kind === "file-start") {
                 incomingFiles.set(parsed.id, {
                   author: parsed.author,
@@ -540,6 +571,11 @@ export function connectP2PRoomTransport(
                 if (!entry || parsed.index >= entry.totalChunks) return;
                 try {
                   const rawPart = fromBase64Url(parsed.data);
+                  const remaining = entry.byteSize - parsed.index * P2P_FILE_CHUNK_BYTES;
+                  if (rawPart.byteLength !== Math.min(P2P_FILE_CHUNK_BYTES, remaining)) {
+                    incomingFiles.delete(parsed.id);
+                    return;
+                  }
                   if (!entry.chunks[parsed.index]) {
                     entry.chunks[parsed.index] = rawPart;
                     entry.receivedChunks += 1;
@@ -571,6 +607,8 @@ export function connectP2PRoomTransport(
       },
       onClose: () => {
         socketOpen = false;
+        peerGeneration++;
+        incomingFiles.clear();
         if (closedIntentionally || terminalRoomError) return;
         callbacks.onPresenceChange({
           status: "disconnected",
@@ -595,6 +633,7 @@ export function connectP2PRoomTransport(
       }),
     sendFile: async (payload) => {
       if (payload.bytes.byteLength > P2P_MAX_FILE_BYTES) return false;
+      const peer = peerGeneration;
       const totalChunks =
         payload.bytes.byteLength === 0
           ? 0
@@ -609,7 +648,7 @@ export function connectP2PRoomTransport(
         totalChunks,
         caption: payload.caption,
         at: payload.at,
-      });
+      }, peer);
       if (!started) return false;
       for (let i = 0; i < totalChunks; i++) {
         const start = i * P2P_FILE_CHUNK_BYTES;
@@ -620,10 +659,10 @@ export function connectP2PRoomTransport(
           id: payload.id,
           index: i,
           data: toBase64Url(slice),
-        });
+        }, peer);
         if (!sent) return false;
       }
-      return sendEncryptedEnvelope({ kind: "file-end", id: payload.id });
+      return sendEncryptedEnvelope({ kind: "file-end", id: payload.id }, peer);
     },
     close: () => {
       closedIntentionally = true;

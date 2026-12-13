@@ -130,7 +130,7 @@ describe("mobile Bot V2 access policy", () => {
       allowGroup: false, groupInviterPolicy: "owner", requireOwnerApproval: true, accessPolicy: policy,
     }));
     expect(screen.queryByRole("button", { name: "全空间成员可用" })).not.toBeInTheDocument();
-    useNavStore.setState({ botManageOpen: false });
+    await act(async () => { useNavStore.setState({ botManageOpen: false }); });
   });
 });
 

@@ -83,7 +83,7 @@ export function AnnouncementModal() {
             className={`py-2.5 px-4 rounded-xl text-[13.5px] font-semibold transition active:scale-[0.99] ${
               hasCta
                 ? "flex-1 bg-[var(--dl-surface)] border border-[var(--dl-border)] text-[var(--dl-text)]"
-                : "w-full bg-[var(--dl-accent)] text-white"
+                : "w-full bg-[var(--dl-accent)] text-on-accent"
             }`}
           >
             我知道了
@@ -92,7 +92,7 @@ export function AnnouncementModal() {
             <button
               type="button"
               onClick={handleCta}
-              className="flex-1 py-2.5 px-4 rounded-xl bg-[var(--dl-accent)] text-white text-[13.5px] font-semibold flex items-center justify-center gap-1.5 transition active:scale-[0.99]"
+              className="flex-1 py-2.5 px-4 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[13.5px] font-semibold flex items-center justify-center gap-1.5 transition active:scale-[0.99]"
             >
               <span className="truncate">{ctaLabel}</span>
               <ArrowUpRight size={15} className="shrink-0" />

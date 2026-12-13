@@ -5,8 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val resolvedVersionName = System.getenv("DUALLANE_APP_VERSION")?.takeIf { it.isNotBlank() } ?: "1.1.0"
-val resolvedVersionCode = System.getenv("DUALLANE_ANDROID_VERSION_CODE")?.toIntOrNull() ?: 10100
+val resolvedVersionName = System.getenv("DUALLANE_APP_VERSION")?.takeIf { it.isNotBlank() } ?: "1.2.0"
+val resolvedVersionCode = System.getenv("DUALLANE_ANDROID_VERSION_CODE")?.toIntOrNull() ?: 10200
 
 val keystorePath = System.getenv("DUALLANE_ANDROID_KEYSTORE")?.takeIf { it.isNotBlank() }
 val keystoreStorePassword = System.getenv("DUALLANE_ANDROID_STORE_PASSWORD")
@@ -16,6 +16,8 @@ val keystoreKeyPassword = System.getenv("DUALLANE_ANDROID_KEY_PASSWORD")
 android {
     namespace = "com.timestarry.duallane"
     compileSdk = 36
+
+    buildFeatures { buildConfig = true }
 
     defaultConfig {
         applicationId = "com.timestarry.duallane"
@@ -76,6 +78,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("androidx.webkit:webkit:1.12.1")

@@ -1,4 +1,5 @@
-@import "tailwindcss";
+@import "tailwindcss" source("../");
+@custom-variant dark (&:where([data-theme-mode="dark"], [data-theme-mode="dark"] *));
 
 @theme {
   --color-bg: var(--dl-bg);
@@ -100,26 +101,26 @@ textarea {
 
 .dl-glass {
   background: var(--dl-glass-chrome);
-  backdrop-filter: blur(18px) saturate(1.4);
   -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  backdrop-filter: blur(18px) saturate(1.4);
 }
 
 [data-transparency="solid"] .dl-glass {
   background: var(--dl-surface);
-  backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .dl-glass-elevated {
   background: var(--dl-glass-elevated);
-  backdrop-filter: blur(22px) saturate(1.5);
   -webkit-backdrop-filter: blur(22px) saturate(1.5);
+  backdrop-filter: blur(22px) saturate(1.5);
 }
 
 [data-transparency="solid"] .dl-glass-elevated {
   background: var(--dl-surface);
-  backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .dl-scroll {
@@ -141,8 +142,9 @@ textarea {
   padding-bottom: var(--safe-bottom);
 }
 
-.pb-ime-or-safe {
-  padding-bottom: max(var(--ime-height), var(--safe-bottom));
+.pb-ime-safe {
+  /* Android excludes the navigation bar from --ime-height. */
+  padding-bottom: calc(var(--ime-height) + var(--safe-bottom));
 }
 
 @keyframes dl-sheet-up {
@@ -195,4 +197,90 @@ textarea {
 [data-motion="reduced"] .animate-sheet-up,
 [data-motion="reduced"] .animate-slide-in {
   animation: none !important;
+}
+
+@layer components {
+  .dl-search-tool {
+    @apply inline-flex size-11 shrink-0 items-center justify-center rounded-full active:bg-soft;
+  }
+
+  .dl-search-heading {
+    @apply px-2 pt-4 pb-1 text-xs font-semibold text-muted;
+  }
+
+  .dl-search-row {
+    @apply flex min-h-11 w-full items-center gap-3 rounded-xl px-2 py-3 text-left text-sm active:bg-soft focus:bg-accent-soft;
+  }
+
+  .dl-search-symbol {
+    @apply inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent;
+  }
+
+  .dl-search-status {
+    @apply px-5 py-10 text-center text-sm text-muted;
+  }
+
+  .dl-search-more {
+    @apply min-h-11 w-full rounded-xl text-[13px] font-medium text-accent active:bg-accent-soft;
+  }
+
+  :is(.dl-search-row, .dl-search-more, .dl-search-tool):focus-visible {
+    @apply outline-2 outline-accent;
+  }
+}
+
+/* The WebView draws behind the system bars. Keep the scrollport above both
+   the gesture area and the extra IME inset reported by the native bridge. */
+.dl-entry-scroll {
+  position: absolute;
+  inset-inline: 0;
+  top: var(--safe-top);
+  bottom: calc(var(--safe-bottom) + var(--ime-height));
+  scroll-padding-block: 16px;
+}
+
+@media (max-height: 720px) {
+  .dl-entry-scroll {
+    padding: 8px 16px 12px;
+  }
+
+  .dl-entry-content {
+    padding-block: 12px;
+  }
+
+  .dl-entry-brand {
+    flex-direction: row;
+    text-align: start;
+    gap: 12px;
+  }
+
+  .dl-entry-mark {
+    max-width: 48px;
+    max-height: 48px;
+  }
+
+  .dl-entry-mark svg {
+    max-width: 78%;
+    max-height: 78%;
+  }
+
+  .dl-entry-direct {
+    margin-top: 12px;
+    padding-block: 12px;
+  }
+
+  .dl-entry-brand h1 {
+    margin-top: 0;
+    font-size: 20px;
+  }
+
+  .dl-entry-brand p {
+    margin-top: 0;
+    font-size: 12px;
+  }
+
+  .dl-entry-card {
+    margin-top: 16px;
+    padding: 14px 16px 8px;
+  }
 }

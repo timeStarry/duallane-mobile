@@ -177,6 +177,32 @@ function scheduleEmoteMediaPrewarm(
 }
 
 const initialCached = loadCachedLibrary();
+let libraryEpoch = 0;
+
+// Capture before the picker or the first write. The vault may already belong
+// to another login before React receives the next bootstrap.
+export function captureLibrarySession(): () => boolean {
+  const epoch = libraryEpoch;
+  const initial = nativeBridge.getSessionSnapshot();
+  return () => {
+    if (epoch !== libraryEpoch) return false;
+    const latest = nativeBridge.getSessionSnapshot();
+    return (!nativeBridge.isNativeAndroid() || latest.authenticated) &&
+      initial.authenticated === latest.authenticated && initial.apiOrigin === latest.apiOrigin &&
+      initial.cacheSessionId === latest.cacheSessionId;
+  };
+}
+
+async function uploadBatch(ids: string[], collectionId: string, current: () => boolean) {
+  const uploaded: CustomEmoteDTO[] = [];
+  for (const id of ids) {
+    if (!current()) throw new Error("登录状态已改变，请重新选择贴纸");
+    const { emote } = await mobileApi.uploadCustomEmote(id, collectionId, !collectionId);
+    if (!current()) throw new Error("登录状态已改变，请重新选择贴纸");
+    if (emote) uploaded.push(emote);
+  }
+  return uploaded;
+}
 
 export const useEmoteStore = create<EmoteState>((set, get) => ({
   loaded: Boolean(initialCached),
@@ -191,12 +217,14 @@ export const useEmoteStore = create<EmoteState>((set, get) => ({
   tabOrder: loadStoredTabOrder(),
 
   refreshLibrary: async (withSettings = true) => {
+    const current = captureLibrarySession();
     set({ loading: true });
     try {
       const [lib, settingsRes] = await Promise.all([
         mobileApi.getEmoteLibrary(),
         withSettings ? mobileApi.getEmoteSettings().catch(() => null) : Promise.resolve(null),
       ]);
+      if (!current()) return;
       const mapped = applyLibraryPayload(lib);
       const nextSettings = settingsRes?.settings || get().settings;
       set({
@@ -213,14 +241,16 @@ export const useEmoteStore = create<EmoteState>((set, get) => ({
       });
       scheduleEmoteMediaPrewarm(mapped.emotes, mapped.collections);
     } catch {
-      set({ loading: false });
+      if (current()) set({ loading: false });
     }
   },
 
   clearCache: () => {
+    libraryEpoch++;
     if (typeof window !== "undefined") {
       try {
         window.localStorage.removeItem(LIBRARY_CACHE_STORAGE_KEY);
+        window.localStorage.removeItem(TAB_ORDER_STORAGE_KEY);
       } catch {
         // ignore
       }
@@ -233,6 +263,7 @@ export const useEmoteStore = create<EmoteState>((set, get) => ({
       collections: [],
       customSrcMap: {},
       settings: null,
+      tabOrder: [],
     });
   },
 
@@ -298,22 +329,20 @@ export const useEmoteStore = create<EmoteState>((set, get) => ({
   },
 
   uploadStickers: async (pickedFileIds, collectionId = "") => {
-    const uploaded: CustomEmoteDTO[] = [];
-    for (const fid of pickedFileIds) {
-      const res = await mobileApi.uploadCustomEmote(fid, collectionId, !collectionId);
-      if (res.emote) uploaded.push(res.emote);
-    }
-    await get().refreshLibrary(false);
-    return uploaded;
+    const current = captureLibrarySession();
+    const uploaded = await uploadBatch(pickedFileIds, collectionId, current);
+    if (current()) await get().refreshLibrary(false);
+    return current() ? uploaded : [];
   },
 
   createPackWithFiles: async (name, pickedFileIds) => {
+    const current = captureLibrarySession();
+    if (!current()) throw new Error("请登录后重试");
     const created = await mobileApi.createEmoteCollection(name.trim());
     const colId = created.collection.id;
-    for (const fid of pickedFileIds) {
-      await mobileApi.uploadCustomEmote(fid, colId, false);
-    }
-    await get().refreshLibrary(false);
+    await uploadBatch(pickedFileIds, colId, current);
+    if (current()) await get().refreshLibrary(false);
+    if (!current()) throw new Error("登录状态已改变，请重新选择贴纸");
     return get().collections.find((c) => c.id === colId) || created.collection;
   },
 
@@ -328,6 +357,7 @@ export const useEmoteStore = create<EmoteState>((set, get) => ({
   },
 
   setReplyAutoMention: async (enabled) => {
+    const epoch = libraryEpoch;
     const prev = get().settings;
     const optimistic: EmoteSettingsDTO = prev
       ? { ...prev, replyAutoMention: enabled }
@@ -345,7 +375,7 @@ export const useEmoteStore = create<EmoteState>((set, get) => ({
       settings: optimistic,
     });
     const res = await mobileApi.updateEmoteSettings({ replyAutoMention: enabled });
-    if (res?.settings) {
+    if (epoch === libraryEpoch && res?.settings) {
       set({ settings: res.settings });
       saveCachedLibrary({
         emotes: get().emotes,

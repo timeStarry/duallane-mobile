@@ -192,6 +192,84 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     expect(after[1].id).toBe("favorites");
   });
 
+  it("edits the local server draft without changing the origin or reviving its selection after closing", () => {
+    const saveOrigin = vi.spyOn(nativeBridge, "setApiOrigin");
+    const dismissSelection = vi.spyOn(nativeBridge, "dismissTextSelection");
+    const selection = document.getSelection()!;
+    try {
+      render(<EntryScreen />);
+      const opener = screen.getByRole("button", { name: "服务器设置" });
+      opener.focus();
+      fireEvent.click(opener);
+      const input = screen.getByLabelText<HTMLInputElement>("服务器地址");
+      fireEvent.click(screen.getByRole("button", { name: "清空服务器地址" }));
+      expect(input).toHaveValue("");
+      expect(input).toHaveFocus();
+      fireEvent.change(input, { target: { value: "https://workspace.example.test" } });
+      input.select();
+      expect(input.selectionEnd).toBeGreaterThan(0);
+      const range = document.createRange();
+      range.selectNodeContents(screen.getByText("服务器地址"));
+      selection.removeAllRanges();
+      selection.addRange(range);
+      expect(selection.toString()).toBe("服务器地址");
+      act(() => { useNavStore.getState().popBack(); });
+      expect(selection.rangeCount).toBe(0);
+      expect(input.selectionStart).toBe(input.selectionEnd);
+      expect(dismissSelection).toHaveBeenCalledOnce();
+      expect(saveOrigin).not.toHaveBeenCalled();
+      expect(opener).toHaveFocus();
+      fireEvent.click(opener);
+      const reopened = screen.getByLabelText<HTMLInputElement>("服务器地址");
+      expect(reopened).toHaveValue(nativeBridge.getSessionSnapshot().apiOrigin);
+      reopened.focus();
+      reopened.select();
+      expect(reopened.selectionEnd).toBeGreaterThan(0);
+      fireEvent.click(screen.getByRole("button", { name: "关闭弹窗" }));
+      expect(reopened.selectionStart).toBe(reopened.selectionEnd);
+      expect(dismissSelection).toHaveBeenCalledTimes(2);
+      expect(opener).toHaveFocus();
+    } finally {
+      saveOrigin.mockRestore();
+      dismissSelection.mockRestore();
+      selection.removeAllRanges();
+      useNavStore.setState({ serverConfigOpen: false });
+    }
+  });
+
+  it("keeps a focused login field visible when native keyboard insets arrive late", () => {
+    let resize: () => void;
+    let viewport: HTMLElement;
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resize = callback; }
+      observe(element: HTMLElement) { viewport = element; }
+      disconnect = disconnect;
+    });
+    try {
+      const { unmount } = render(<EntryScreen />);
+      fireEvent.click(screen.getByRole("button", { name: "邮箱验证码" }));
+      const email = screen.getByLabelText("登录邮箱");
+      const scroll = vi.spyOn(email, "scrollIntoView");
+      email.focus();
+      vi.spyOn(email, "getBoundingClientRect").mockReturnValue(new DOMRect(32, 255, 256, 44));
+      const frame = vi.spyOn(viewport!, "getBoundingClientRect");
+      frame.mockReturnValue(new DOMRect(0, 24, 320, 520));
+      resize!();
+      expect(scroll).not.toHaveBeenCalled();
+      frame.mockReturnValue(new DOMRect(0, 24, 320, 260));
+      resize!();
+      expect(scroll).toHaveBeenCalledWith({ block: "center", inline: "nearest" });
+      email.blur();
+      resize!();
+      expect(scroll).toHaveBeenCalledTimes(1);
+      unmount();
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders EntryScreen with GitHub PKCE login and Dual-Lane direct entry", () => {
     const spy = vi.spyOn(nativeBridge, "startGitHubOAuth").mockImplementation(() => {});
     render(<EntryScreen />);
@@ -205,7 +283,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     spy.mockRestore();
   });
 
-  it("navigates authenticated workspace tabs, chat room, hardware back stack, and omits space admin", () => {
+  it("navigates authenticated workspace tabs, chat room, hardware back stack, and omits space admin", async () => {
     const parsed = parseBootstrapPayload({
       auth: {
         enabled: true,
@@ -254,7 +332,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
 
     // Enter full-screen chat room
     fireEvent.click(screen.getByText("Astra"));
-    expect(screen.getByText("移动端重构已就绪")).toBeInTheDocument();
+    expect(await screen.findByText("移动端重构已就绪", {}, { timeout: 5000 })).toBeInTheDocument();
 
     // Pop hardware back from chat room -> back to conversation list
     act(() => {
@@ -270,7 +348,8 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     expect(nav.textContent).not.toContain("直连");
 
     fireEvent.click(screen.getByText("我"));
-    expect(screen.getByText("外观与主题")).toBeInTheDocument();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(await screen.findByText("外观与主题")).toBeInTheDocument();
     expect(screen.queryByText(/与 PC/)).not.toBeInTheDocument();
     expect(screen.queryByText(/设计语言/)).not.toBeInTheDocument();
     expect(screen.getByText("一对一加密直连")).toBeInTheDocument();
@@ -463,6 +542,60 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     snapSpy.mockRestore();
   });
 
+  it("ignores an email challenge returned after the user changed the address", async () => {
+    let finish!: (response: Awaited<ReturnType<typeof mobileApi.sendLoginEmailCode>>) => void;
+    const send = vi.spyOn(mobileApi, "sendLoginEmailCode").mockReturnValueOnce(
+      new Promise((resolve) => { finish = resolve; })
+    );
+    const verify = vi.spyOn(mobileApi, "verifyLoginEmail").mockResolvedValue({ ok: true });
+    render(<EntryScreen />);
+    fireEvent.click(screen.getByRole("button", { name: "邮箱验证码" }));
+    const email = screen.getByLabelText("登录邮箱");
+    fireEvent.change(email, { target: { value: "first@example.test" } });
+    fireEvent.click(screen.getByText("获取验证码"));
+    expect(send).toHaveBeenCalledWith("first@example.test");
+    fireEvent.change(email, { target: { value: "second@example.test" } });
+    await act(async () => {
+      finish({ challengeId: "old", maskedEmail: "f***@example.test", expiresAt: "2099-12-12T12:00:00Z", cooldownSec: 60 });
+    });
+    fireEvent.change(screen.getByLabelText("邮箱验证码"), { target: { value: "123456" } });
+    expect(screen.getByRole("button", { name: "验证并进入空间" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "获取验证码" })).toBeEnabled();
+    expect(verify).not.toHaveBeenCalled();
+    send.mockRestore();
+    verify.mockRestore();
+  });
+
+  it("resets an in-flight challenge on address change and focuses the current code across retries", async () => {
+    let finish!: (response: Awaited<ReturnType<typeof mobileApi.sendLoginEmailCode>>) => void;
+    const latest = { challengeId: "new", maskedEmail: "b***@example.test", expiresAt: "2099-11-15T16:00:00Z", cooldownSec: 23 };
+    const sendSpy = vi.spyOn(mobileApi, "sendLoginEmailCode")
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(latest);
+    const verify = vi.spyOn(mobileApi, "verifyLoginEmail").mockRejectedValueOnce(new Error("验证码错误或已失效"));
+    render(<EntryScreen />);
+    fireEvent.click(screen.getByRole("button", { name: "邮箱验证码" }));
+    const email = screen.getByLabelText("登录邮箱");
+    const digits = screen.getByLabelText("邮箱验证码") as HTMLInputElement;
+    fireEvent.change(email, { target: { value: "first@example.test" } });
+    fireEvent.click(screen.getByText("获取验证码"));
+    fireEvent.change(email, { target: { value: "second@example.test" } });
+    expect(screen.getByText("获取验证码")).toBeEnabled();
+    fireEvent.keyDown(email, { key: "Enter", isComposing: true });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.keyDown(email, { key: "Enter" }); });
+    expect(digits).toHaveFocus();
+    await act(async () => { finish({ ...latest, challengeId: "old", cooldownSec: 85 }); });
+    expect(screen.getByRole("button", { name: /2[0-3] 秒后重发/ })).toBeDisabled();
+    fireEvent.change(digits, { target: { value: "12 34 56" } });
+    await act(async () => { fireEvent.keyDown(digits, { key: "Enter" }); });
+    expect(verify).toHaveBeenCalledWith("second@example.test", "new", "123456");
+    expect(digits).toHaveFocus();
+    expect([digits.selectionStart, digits.selectionEnd]).toEqual([0, 6]);
+    sendSpy.mockRestore();
+    verify.mockRestore();
+  });
+
   it("accepts verification code login without a manually bound email", async () => {
     const sendSpy = vi.spyOn(mobileApi, "sendLoginEmailCode").mockResolvedValue({
       challengeId: "chal_mob_1",
@@ -477,7 +610,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
 
     render(<EntryScreen />);
     fireEvent.click(screen.getByRole("button", { name: "邮箱验证码" }));
-    expect(screen.getByText(/未绑定时使用 GitHub 已验证的主邮箱/)).toBeInTheDocument();
+    expect(screen.getByText(/已绑定邮箱或 GitHub 已验证的主邮箱/)).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("登录邮箱"), {
       target: { value: "octocat@example.test" },
@@ -489,7 +622,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     expect(useNavStore.getState().toast?.message).toBe("若该邮箱可用于登录，请查收验证码");
 
     fireEvent.change(screen.getByLabelText("邮箱验证码"), {
-      target: { value: "839201" },
+      target: { value: "839 201" },
     });
     await act(async () => {
       fireEvent.click(screen.getByText("验证并进入空间"));
@@ -592,13 +725,13 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
       fireEvent.click(screen.getByText("我知道了"));
     });
     fireEvent.click(screen.getByText("我"));
-    expect(screen.getByText("登录邮箱")).toBeInTheDocument();
+    expect(await screen.findByText("登录邮箱")).toBeInTheDocument();
     expect(screen.getByText("owner@tsio.top")).toBeInTheDocument();
 
     ackSpy.mockRestore();
   });
 
-  it("sanitizes @__duallane_bot mentions, shows live botOnline status, and sends favorited built-in stickers directly", () => {
+  it("sanitizes @__duallane_bot mentions, shows live botOnline status, and sends favorited built-in stickers directly", async () => {
     const parsed = parseBootstrapPayload({
       auth: {
         enabled: true,
@@ -676,7 +809,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     useNavStore.setState({ activeChatId: "conv_comet_dm" });
 
     const { unmount } = render(<App />);
-    expect(screen.getByText("在线 · AI 智能体实时通道")).toBeInTheDocument();
+    expect(await screen.findByText("在线 · AI 智能体实时通道")).toBeInTheDocument();
     unmount();
 
     // Favorited built-in sticker sends built-in token directly instead of custom:<uuid>
@@ -900,7 +1033,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
       });
     });
     expect(useWorkspaceStore.getState().conversations["conv_grp"].mentionCount).toBe(1);
-    expect(screen.getByText("[有人@我]")).toBeInTheDocument();
+    expect(screen.getByLabelText("有人 @我")).toBeInTheDocument();
     expect(screen.getByText("王工: @所有人 今晚发版")).toBeInTheDocument();
     expect(syncCtxSpy).toHaveBeenCalled();
 
@@ -908,7 +1041,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     await act(async () => {
       fireEvent.click(screen.getByText("核心研发群"));
     });
-    const composer = screen.getByPlaceholderText("发送消息到 核心研发群…");
+    const composer = await screen.findByPlaceholderText("发送消息到 核心研发群…");
     fireEvent.change(composer, { target: { value: "@" } });
     const candidateBar = screen.getByTestId("mention-candidate-bar");
     expect(candidateBar.textContent).toContain("@所有人");
@@ -918,19 +1051,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     syncCtxSpy.mockRestore();
   });
 
-  it("supports private member remarks, boss-key collapse, huge paste .txt upload, lightbox zoom, recent emojis, and keep-alive controls", async () => {
-    const remarkSpy = vi.spyOn(mobileApi, "setMemberRemark").mockResolvedValue({ ok: true });
-    const uploadTxtSpy = vi.spyOn(nativeBridge, "uploadTextAttachment").mockResolvedValue({
-      id: "att_txt_1",
-      fileName: "pasted.txt",
-      mimeType: "text/plain; charset=utf-8",
-      byteSize: 6500,
-      url: "/api/workspace/files/att_txt_1/download",
-      downloadUrl: "/api/workspace/files/att_txt_1/download",
-    });
-    const sendMsgSpy = vi
-      .spyOn(mobileApi, "sendMessage")
-      .mockResolvedValue({ message: { id: "m_sent_txt", createdAt: "2026-11-16T12:00:00Z" } });
+  function prepareMemberChat() {
     vi.spyOn(useWorkspaceStore.getState(), "bootstrapWorkspace").mockResolvedValue();
     vi.spyOn(useWorkspaceStore.getState(), "loadConversationMessages").mockResolvedValue(true);
     vi.spyOn(useWorkspaceStore.getState(), "markRead").mockImplementation(() => {});
@@ -997,6 +1118,22 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
         localOnly: true,
       },
     });
+  }
+
+  it("preserves member remarks, collapsed media and editor focus when sending long and consecutive messages", async () => {
+    prepareMemberChat();
+    const remarkSpy = vi.spyOn(mobileApi, "setMemberRemark").mockResolvedValue({ ok: true });
+    const uploadTxtSpy = vi.spyOn(nativeBridge, "uploadTextAttachment").mockResolvedValue({
+      id: "att_txt_1",
+      fileName: "pasted.txt",
+      mimeType: "text/plain; charset=utf-8",
+      byteSize: 6500,
+      url: "/api/workspace/files/att_txt_1/download",
+      downloadUrl: "/api/workspace/files/att_txt_1/download",
+    });
+    const sendMsgSpy = vi
+      .spyOn(mobileApi, "sendMessage")
+      .mockResolvedValue({ message: { id: "m_sent_txt", createdAt: "2026-11-16T12:00:00Z" } });
 
     // Category A3: Set private member remark updates member displayName & direct conversation title
     await act(async () => {
@@ -1010,7 +1147,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     const { unmount } = render(<App />);
 
     // Category A1: Auto-collapsed image renders [图片 · 点击展开] capsule, expanding on click
-    const capsule = screen.getByText("[图片 · 点击展开]");
+    const capsule = await screen.findByText("[图片 · 点击展开]");
     expect(capsule).toBeInTheDocument();
     fireEvent.click(capsule);
     const imgEl = screen.getByAltText("arch.png");
@@ -1018,10 +1155,10 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
 
     // Category A5: Lightbox double-click toggles 1.0x <-> 2.2x zoom
     fireEvent.click(imgEl);
-    const lightboxImg = screen
-      .getByTestId("media-lightbox")
+    const lightboxImg = (await screen.findByTestId("media-lightbox", {}, { timeout: 5000 }))
       .querySelector("img[data-zoom-scale]") as HTMLImageElement;
     expect(lightboxImg).not.toBeNull();
+    fireEvent.load(lightboxImg);
     expect(lightboxImg.getAttribute("data-zoom-scale")).toBe("1.0");
     fireEvent.doubleClick(lightboxImg);
     expect(lightboxImg.getAttribute("data-zoom-scale")).toBe("2.2");
@@ -1052,7 +1189,7 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     expect(sendMsgSpy).toHaveBeenCalledTimes(1);
 
     // Continuous messaging: tapping Send prevents pointer/mouse blur and keeps textarea focused
-    textarea.focus();
+    act(() => { textarea.focus(); });
     expect(document.activeElement).toBe(textarea);
     fireEvent.change(textarea, { target: { value: "测试连续发送不收起输入法" } });
     const sendBtn = screen.getByLabelText("发送消息");
@@ -1065,22 +1202,36 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     });
     expect(sendMsgSpy).toHaveBeenCalledTimes(2);
     expect(document.activeElement).toBe(textarea);
+    unmount();
+    remarkSpy.mockRestore();
+    uploadTxtSpy.mockRestore();
+    sendMsgSpy.mockRestore();
+  });
 
-    // Switch to MeTab: verify zero flat switch sprawl on root MeTab & secondary sheet navigation
+  it("opens notification and reading preferences as separate sheets on return from chat", async () => {
+    prepareMemberChat();
+    const preferences = vi.spyOn(mobileApi, "getMyNotificationSettings").mockResolvedValue({
+      offlineEmailEnabled: false,
+      fieldKey: "enabled",
+    });
+    useNavStore.setState({ activeChatId: "conv_dm" });
+    const { unmount } = render(<App />);
+    await screen.findByLabelText("本会话话题列表");
     act(() => {
       useNavStore.getState().closeChat();
       useNavStore.getState().setActiveTab("me");
     });
     expect(screen.queryAllByRole("switch")).toHaveLength(0);
-    expect(screen.queryByText("后台常驻实时连接")).not.toBeInTheDocument();
-    expect(screen.getByText("消息通知与后台常驻")).toBeInTheDocument();
+    expect(screen.queryByText("后台常驻连接")).not.toBeInTheDocument();
+    expect(await screen.findByText("消息通知与后台连接")).toBeInTheDocument();
     expect(screen.getByText("聊天阅读与自动折叠")).toBeInTheDocument();
     expect(screen.getByText("外观与主题")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByText("消息通知与后台常驻"));
+    fireEvent.click(screen.getByText("消息通知与后台连接"));
     expect(useNavStore.getState().meSubSheet).toBe("notifications");
-    expect(screen.getByText("后台常驻实时连接")).toBeInTheDocument();
-    expect(screen.getAllByRole("switch")).toHaveLength(2);
+    expect(screen.getByText("后台常驻连接")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "后台常驻连接" })).toBeInTheDocument();
+    expect(await screen.findByText("离线邮件提醒")).toBeInTheDocument();
 
     act(() => {
       expect(useNavStore.getState().popBack()).toBe(true);
@@ -1095,8 +1246,15 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
       expect(useNavStore.getState().popBack()).toBe(true);
     });
     expect(useNavStore.getState().meSubSheet).toBeNull();
+    unmount();
+    preferences.mockRestore();
+  });
 
-    // Bot management: clicking "复制配对指令" requests valid v1 scopes and copies full Agent prompt
+  it("copies a pairing prompt with the supported bot permissions from the account tab", async () => {
+    prepareMemberChat();
+    useNavStore.setState({ activeTab: "me" });
+    const { unmount } = render(<App />);
+    await screen.findByText("我的机器人与解绑管理");
     const listBotsSpy = vi.spyOn(mobileApi, "listBots").mockResolvedValue([
       { id: "bot_1", botUserId: "u_bot_1", name: "Astra", status: "active" },
     ]);
@@ -1129,9 +1287,8 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     await act(async () => {
       fireEvent.click(screen.getByText("我的机器人与解绑管理"));
     });
-    await act(async () => {
-      fireEvent.click(screen.getByText("Astra"));
-    });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    fireEvent.click(await screen.findByText("Astra"));
     await act(async () => {
       fireEvent.click(screen.getByText("复制配对指令"));
     });
@@ -1155,8 +1312,10 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     createSetupSpy.mockRestore();
     copySpy.mockRestore();
     unmount();
+  });
 
-    // Category B3: Recent 8 unicode emojis persisted in StickerDrawer
+  it("keeps recently used emoji when changing sticker tabs", () => {
+    prepareMemberChat();
     const inserted: string[] = [];
     render(
       <StickerDrawer
@@ -1172,10 +1331,8 @@ describe("DualLane Mobile Clean-Room v1.0.9 Core", () => {
     const pickedChar = unicodeBtn.textContent || "";
     fireEvent.click(unicodeBtn);
     expect(inserted).toEqual([pickedChar]);
-    expect(screen.getByTestId("recent-emojis-section")).toBeInTheDocument();
-
-    remarkSpy.mockRestore();
-    uploadTxtSpy.mockRestore();
-    sendMsgSpy.mockRestore();
+    fireEvent.click(screen.getByText("收藏"));
+    fireEvent.click(screen.getByText("Emoji"));
+    expect(screen.getByTestId("recent-emojis-section")).toHaveTextContent(pickedChar);
   });
 });

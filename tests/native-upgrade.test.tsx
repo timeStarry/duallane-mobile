@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StrictMode } from "react";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { nativeBridge } from "@/native/bridge";
 import { useUpdateStore } from "@/shared/updater";
 import { beginMobileWrite, hasMobileDrafts, isMobileWritePending, setMobileDraftActivity } from "@/shared/activity";
@@ -95,11 +95,11 @@ describe("native mandatory update and OTA compatibility", () => {
     const back = vi.spyOn(nativeBridge, "setBackPressHandler");
     try {
       render(<App />);
-      await vi.waitFor(() => expect(check).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(check).toHaveBeenCalledTimes(1));
       expect(bootstrap).not.toHaveBeenCalled();
       expect(back.mock.calls[0][0]?.()).toBe(true);
-      act(() => window.__duallaneOnAppResumed?.());
-      await vi.waitFor(() => expect(check).toHaveBeenCalledTimes(2));
+      await act(async () => { window.__duallaneOnAppResumed?.(); });
+      await waitFor(() => expect(check).toHaveBeenCalledTimes(2));
       expect(bootstrap).not.toHaveBeenCalled();
       expect(screen.getByTestId("required-native-update")).toBeInTheDocument();
     } finally {
@@ -204,10 +204,10 @@ describe("native mandatory update and OTA compatibility", () => {
     await useUpdateStore.getState().checkForUpdates();
     render(<RequiredNativeUpdate />);
     fireEvent.click(screen.getByRole("button", { name: "下载并安装更新" }));
-    await vi.waitFor(() => expect(screen.getByRole("button", { name: "继续安装更新" })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: "继续安装更新" })).toBeInTheDocument());
     expect(install).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "继续安装更新" }));
-    await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
   });
 
   it("refreshes a stale APK on mandatory-gate entry without offering a package below the new minimum", async () => {
@@ -219,7 +219,7 @@ describe("native mandatory update and OTA compatibility", () => {
     const latest = release(10100);
     const request = vi.spyOn(nativeBridge, "request").mockResolvedValue(json(latest));
     render(<RequiredNativeUpdate />);
-    await vi.waitFor(() => expect(useUpdateStore.getState().latestRelease?.versionCode).toBe(10100));
+    await waitFor(() => expect(useUpdateStore.getState().latestRelease?.versionCode).toBe(10100));
     expect(request).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("button", { name: "下载并安装更新" })).toBeEnabled();
   });

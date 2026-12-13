@@ -1,3 +1,4 @@
+import { ForwardMessageSheet } from "./ForwardMessageSheet";
 import { useMemo, useState } from "react";
 import { Check } from "lucide-react";
 import { Avatar } from "@/components/Avatar";
@@ -11,17 +12,12 @@ export function CreateAndForwardSheets() {
   const createChatMode = useNavStore((s) => s.createChatMode);
   const setCreateChatMode = useNavStore((s) => s.setCreateChatMode);
   const forwardingMessageIds = useNavStore((s) => s.forwardingMessageIds);
-  const setForwardingMessageIds = useNavStore((s) => s.setForwardingMessageIds);
-  const openChat = useNavStore((s) => s.openChat);
   const showToast = useNavStore((s) => s.showToast);
 
   const members = useWorkspaceStore((s) => s.members);
   const currentUser = useWorkspaceStore((s) => s.currentUser);
-  const conversations = useWorkspaceStore((s) => s.conversations);
-  const conversationOrder = useWorkspaceStore((s) => s.conversationOrder);
   const startDirectChatWithUser = useWorkspaceStore((s) => s.startDirectChatWithUser);
   const createGroup = useWorkspaceStore((s) => s.createGroup);
-  const forwardMessage = useWorkspaceStore((s) => s.forwardMessage);
 
   const [groupTitle, setGroupTitle] = useState("");
   const [groupEmoji, setGroupEmoji] = useState("🚀");
@@ -130,7 +126,7 @@ export function CreateAndForwardSheets() {
                     <span
                       className={`w-5 h-5 rounded-full border flex items-center justify-center ${
                         checked
-                          ? "bg-[var(--dl-accent)] border-[var(--dl-accent)] text-white"
+                          ? "bg-[var(--dl-accent)] border-[var(--dl-accent)] text-on-accent"
                           : "border-[var(--dl-border)]"
                       }`}
                     >
@@ -147,7 +143,7 @@ export function CreateAndForwardSheets() {
               type="button"
               disabled={busy || !groupTitle.trim()}
               onClick={() => void handleCreateGroup()}
-              className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-white font-semibold text-[15px] disabled:opacity-50"
+              className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[15px] disabled:opacity-50"
             >
               {busy ? "创建中…" : `立即创建群聊 (${selectedUserIds.length} 人)`}
             </button>
@@ -155,43 +151,7 @@ export function CreateAndForwardSheets() {
         </div>
       </BottomSheet>
 
-      {/* Forward Message Sheet */}
-      <BottomSheet
-        open={Boolean(forwardingMessageIds?.length)}
-        onClose={() => setForwardingMessageIds(null)}
-        title="转发到会话"
-      >
-        <div className="p-3 space-y-1">
-          {conversationOrder.map((cid) => {
-            const c = conversations[cid];
-            if (!c) return null;
-            return (
-              <button
-                key={cid}
-                type="button"
-                onClick={async () => {
-                  const ids = forwardingMessageIds || [];
-                  setForwardingMessageIds(null);
-                  await forwardMessage(ids, cid);
-                  openChat(cid);
-                }}
-                className="w-full px-3.5 py-2.5 rounded-2xl flex items-center gap-3 text-left active:bg-[var(--dl-card)]"
-              >
-                <Avatar
-                  name={c.title}
-                  src={c.avatarUrl}
-                  emoji={c.avatarEmoji}
-                  kind={c.kind === "saved" ? "saved" : c.kind === "group" ? "group" : "user"}
-                  size={38}
-                />
-                <span className="text-[14px] font-semibold text-[var(--dl-text)] truncate">
-                  {c.title}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </BottomSheet>
+      {forwardingMessageIds?.length ? <ForwardMessageSheet messageIds={forwardingMessageIds} /> : null}
     </>
   );
 }
