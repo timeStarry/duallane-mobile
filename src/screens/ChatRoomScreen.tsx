@@ -56,7 +56,6 @@ import { isPendingMediaMessage, isStickerImageMimeType } from "@/shared/workspac
 import { isSingleBuiltInSticker } from "@/shared/emotes";
 import { formatBytes, formatDateDivider, formatMessageClock, isSameCalendarDay } from "@/shared/format";
 import { timelineContinuations } from "@/shared/message-grouping";
-import { useThemeStore } from "@/shared/theme-store";
 import { useComposerSelection, type ComposerSelection } from "@/shared/use-composer-selection";
 import { useMessageViewport } from "@/shared/use-message-viewport";
 import { useEmoteStore } from "@/store/emote-store";
@@ -211,7 +210,6 @@ export function ChatRoomScreen({ conversationId }: { conversationId: string }) {
   const unreadBarRef = useRef<HTMLDivElement>(null);
   const pendingUnreadJump = useRef<string | null>(null);
   const localUnreadJump = useRef<string | null>(null);
-  const programmaticScrollLockUntilRef = useRef(0);
   const [hugePaste, setHugePasteState] = useState<{
     text: string;
     charCount: number;
@@ -302,7 +300,6 @@ export function ChatRoomScreen({ conversationId }: { conversationId: string }) {
     setMobileDraftActivity(`edit:${conversationId}`, false);
     if (useWorkspaceStore.getState().editingMessageId) setEditingMessageId(null);
   }, [conversationId, setEditingMessageId]);
-  const reducedMotion = useThemeStore((s) => s.reducedMotion);
 
   const directPeer = useMemo(() => {
     if (!conv || conv.kind !== "direct") return undefined;
@@ -510,13 +507,11 @@ export function ChatRoomScreen({ conversationId }: { conversationId: string }) {
     setConversationReading(conversationId, false);
     const target = document.getElementById(`msg-${highlightedMessageId}`);
     if (target) {
-      programmaticScrollLockUntilRef.current = Date.now() + 800;
       target.scrollIntoView?.({ behavior: "auto", block: "center" });
       if (listRef.current) {
         const list = listRef.current;
         rememberPosition(list.scrollTop);
-        // Centering a recent hit may already expose the tail. The ensuing
-        // scroll event can be suppressed while the highlight is settling.
+        // A recent hit may already expose the tail without a scroll event.
         const atTail = list.scrollHeight - list.clientHeight - list.scrollTop <= BOTTOM_DISTANCE;
         nearBottomRef.current = atTail;
         if (atTail) setLiveBelowIds([]);
@@ -949,20 +944,14 @@ export function ChatRoomScreen({ conversationId }: { conversationId: string }) {
     if (!dismissedUnread || unreadNavigation?.firstMessageId !== targetId || !list || !target || !list.contains(target)) return;
     const marker = unreadDividerRef.current?.getBoundingClientRect();
     const anchor = marker?.height ? marker : target.getBoundingClientRect();
-    const top = Math.max(0, list.scrollTop + anchor.top - list.getBoundingClientRect().top - 12);
-    // Short conversations can stay at the bottom without emitting a scroll event.
-    const leavesBottom = list.scrollHeight - list.clientHeight - top > BOTTOM_DISTANCE;
-    programmaticScrollLockUntilRef.current = leavesBottom ? Date.now() + 750 : 0;
-    setShowScrollBottom(leavesBottom);
-    if (leavesBottom) {
-      rememberPosition(top);
-      nearBottomRef.current = false;
-      setConversationReading(conversationId, false);
-    }
-    const motionReduced = reducedMotion || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (typeof list.scrollTo === "function") list.scrollTo({ top, behavior: motionReduced ? "auto" : "smooth" });
-    else list.scrollTop = top;
-  }, [conversationId, dismissedUnread, reducedMotion, rememberPosition, setConversationReading, unreadNavigation?.firstMessageId]);
+    // Commit before paint. A delayed scroll event must never lock out a return gesture.
+    list.scrollTop = Math.max(0, list.scrollTop + anchor.top - list.getBoundingClientRect().top - 12);
+    rememberPosition(list.scrollTop);
+    const atTail = list.scrollHeight - list.clientHeight - list.scrollTop <= BOTTOM_DISTANCE;
+    nearBottomRef.current = atTail;
+    setShowScrollBottom(!atTail);
+    if (!atTail) setConversationReading(conversationId, false);
+  }, [conversationId, dismissedUnread, rememberPosition, setConversationReading, unreadNavigation?.firstMessageId]);
 
   const visibleTypers = typers.filter((entry) => entry.expiresAt > Date.now());
   const thinkingTypers = visibleTypers.filter((entry) => entry.state === "thinking");
@@ -1211,15 +1200,15 @@ export function ChatRoomScreen({ conversationId }: { conversationId: string }) {
           const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
           const wasNearBottom = nearBottomRef.current;
           const isBottom = dist <= BOTTOM_DISTANCE;
-          if (Date.now() >= programmaticScrollLockUntilRef.current || !isBottom) {
-            nearBottomRef.current = isBottom;
-            setConversationReading(conversationId, isBottom && Boolean(visitRef.current?.settled) && !document.hidden && !obscured);
-            if (!wasNearBottom && isBottom) {
-              setLiveBelowIds([]);
-              if (visitRef.current?.settled && latestRenderedMessageId) markRead(conversationId, { messageId: latestRenderedMessageId });
-            }
+          nearBottomRef.current = isBottom;
+          const returned = !wasNearBottom && isBottom;
+          if (returned && highlightedMessageId && targetAvailable) dismissHistoryTarget();
+          setConversationReading(conversationId, isBottom && Boolean(visitRef.current?.settled) && !document.hidden && !obscured);
+          if (returned) {
+            setLiveBelowIds([]);
+            if (visitRef.current?.settled && latestRenderedMessageId) markRead(conversationId, { messageId: latestRenderedMessageId });
           }
-          setShowScrollBottom(!nearBottomRef.current);
+          setShowScrollBottom(!isBottom);
           if (
             el.scrollTop < 120 && !highlightedMessageId &&
             hasMoreBefore !== false &&

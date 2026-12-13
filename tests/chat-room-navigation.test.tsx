@@ -513,6 +513,60 @@ describe("mobile conversation navigation", () => {
     expect(screen.queryByRole("button", { name: "2 条新消息" })).not.toBeInTheDocument();
   });
 
+  it.each(["unread", "search", "unread after resize"])("hands control back on an immediate manual return after jumping via %s", async (kind) => {
+    const coalesced = kind === "unread after resize";
+    let resize!: () => void;
+    if (coalesced) {
+      vi.stubGlobal("ResizeObserver", class {
+        constructor(callback: () => void) { resize = callback; }
+        observe() {}
+        disconnect() {}
+      });
+    }
+    useThemeStore.setState({ reducedMotion: true });
+    render(<ChatRoomScreen conversationId="chat" />);
+    const prompt = await screen.findByRole("button", { name: "2 条新消息" });
+    await waitFor(() => expect(useWorkspaceStore.getState().conversations.chat.unreadCount).toBe(0));
+    vi.mocked(mobileApi.markConversationRead).mockClear();
+    const list = screen.getByTestId("chat-message-scroll");
+    if (coalesced) {
+      // The WebView may send only the final scroll when the keyboard and the jump share a frame.
+      Object.defineProperty(list, "clientHeight", { value: 240 });
+      Object.defineProperty(list, "scrollHeight", { value: 1240 });
+      let top = 1000;
+      Object.defineProperty(list, "scrollTop", {
+        get: () => top,
+        set: (value: number) => { top = Math.min(1000, value); },
+      });
+      act(() => resize());
+    }
+    list.scrollTop = 1000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    if (kind !== "search") {
+      const first = document.getElementById("msg-new-1")!;
+      vi.spyOn(first, "getBoundingClientRect").mockReturnValue({ top: -400 } as DOMRect);
+      fireEvent.click(prompt);
+    } else {
+      const row = document.getElementById("msg-old")!;
+      vi.spyOn(row, "scrollIntoView").mockImplementation(() => { list.scrollTop = 588; });
+      act(() => { useWorkspaceStore.getState().jumpToMessage("chat", "old"); });
+    }
+    expect(list.scrollTop).toBe(588);
+    if (!coalesced) fireEvent.scroll(list);
+    expect(useWorkspaceStore.getState().readingConversationId).toBeNull();
+    fireEvent.touchStart(list);
+    clock.mockReturnValue(1_350);
+    list.scrollTop = 1000;
+    fireEvent.scroll(list);
+    fireEvent.touchEnd(list);
+    clock.mockRestore();
+    expect(screen.queryByRole("button", { name: /回到底部/ })).not.toBeInTheDocument();
+    expect(useWorkspaceStore.getState().readingConversationId).toBe("chat");
+    const id = "live-after-return-" + kind;
+    act(() => { incoming(id); });
+    await waitFor(() => expect(mobileApi.markConversationRead).toHaveBeenCalledWith("chat", id));
+  });
+
   it("does not invent an unread target from cached data after a failed refresh", async () => {
     vi.mocked(mobileApi.listMessages).mockRejectedValue(new Error("synthetic offline"));
     render(<ChatRoomScreen conversationId="chat" />);

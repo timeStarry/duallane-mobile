@@ -49,7 +49,10 @@ export function useMessageViewport(
   // A search or unread jump can precede its browser scroll event by a frame.
   const rememberPosition = useCallback((top: number) => {
     const view = viewport.current;
-    if (view) view.readingTop = top;
+    if (!view) return;
+    // An explicit jump supersedes any unreported resize at the previous position.
+    view.layoutTop = null;
+    view.readingTop = top;
   }, []);
 
   function isLayoutScroll(el: HTMLDivElement) {

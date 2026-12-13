@@ -184,6 +184,33 @@ describe("workspace unread reads are explicit bounded writes", () => {
     expect(latestReadAnchorId([late, { ...message("last"), creationSeq: 12 }])).toBe("late");
   });
 
+  it.each([false, true])("rechecks the visible tail when a personal receipt overtakes HTTP (new tail already read: %s)", async (advanced) => {
+    let finish!: (value: Record<string, unknown>) => void;
+    const api = vi.mocked(mobileApi.markConversationRead);
+    const receipt = { lastReadSeq: 12, lastReadMessageId: "last", unreadCount: 0, mentionCount: 0 };
+    const id = advanced ? "already-read" : "still-visible";
+    const latest = { ...receipt, lastReadSeq: 13, lastReadMessageId: id };
+    api.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; })).mockResolvedValue(latest);
+    useWorkspaceStore.setState({ messagesByConv: { chat: [{ ...message("last"), creationSeq: 12 }] } });
+    openReading();
+    const { markRead, applyRealtimeEvent } = useWorkspaceStore.getState();
+    markRead("chat", { messageId: "last" });
+    applyRealtimeEvent({ type: "message.created", seq: 13, payload: {
+      conversationId: "chat", message: { id, authorId: "peer", plainText: "已显示的新消息" },
+    } });
+    markRead("chat", { messageId: id });
+    applyRealtimeEvent({ type: "conversation.read", payload: {
+      conversationId: "chat", userId: "me", ...(advanced ? latest : receipt),
+    } });
+    const remaining = useWorkspaceStore.getState().conversations.chat.unreadCount;
+    finish(receipt);
+    await settle();
+    await settle();
+    expect(remaining).toBe(advanced ? 0 : 1);
+    expect(api.mock.calls).toEqual(advanced ? [["chat", "last"]] : [["chat", "last"], ["chat", id]]);
+    expect(useWorkspaceStore.getState().conversations.chat).toMatchObject(latest);
+  });
+
   it("uses the authoritative unread projection for repeated delivery and recall", () => {
     const event = { type: "message.created", seq: 14, payload: {
       conversationId: "chat",

@@ -1556,7 +1556,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         (message.creationSeq !== undefined || !message.threadRootId) && (message.status === "sent" || message.status === "read"));
       const hasNewerMessage = Number.isFinite(readMs) && Date.parse(conversation.lastMessageAt || "") > readMs;
       const clearsSnapshot = Number.isFinite(readMs) ? !hasNewerMessage : conversation === unchanged;
-      const arrived = unchanged && pendingReads.get(conversationId)?.arrived;
+      // The same receipt can reach us over the socket before the HTTP response.
+      // Only live arrivals beyond its marker survive, never arbitrary cached rows.
+      const arrived = pendingReads.get(conversationId)?.arrived;
       const concurrent = newerMessages.filter((message) => arrived?.has(message.id));
       const snapshotCount = nonnegativeInteger(response.unreadCount) ?? Math.max(newerMessages.length, clearsSnapshot ? 0 : conversation.unreadCount);
       const unreadCount = Math.max(concurrent.length, snapshotCount);
