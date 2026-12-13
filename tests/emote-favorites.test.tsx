@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StickerDrawer } from "@/components/StickerDrawer";
 import { nativeBridge } from "@/native/bridge";
@@ -7,6 +7,7 @@ import { useEmoteStore } from "@/store/emote-store";
 import { useWorkspaceStore } from "@/store/workspace-store";
 
 const cacheKey = "duallane:mobile:emote-library:v1";
+const recentKey = "duallane:mobile:recent-emojis:v1";
 const createdAt = "2026-11-18T00:00:00Z";
 const builtin: CustomEmoteDTO = {
   id: "11db8cdd-859e-48ab-8d10-0d0d32b874a1",
@@ -64,7 +65,112 @@ afterEach(() => {
   useEmoteStore.setState(useEmoteStore.getInitialState());
   useWorkspaceStore.setState(useWorkspaceStore.getInitialState());
   window.localStorage.removeItem(cacheKey);
+  window.localStorage.removeItem(recentKey);
+  window.localStorage.removeItem("duallane:v1:emote-tab-order");
   vi.restoreAllMocks();
+});
+
+describe("emoji drawer", () => {
+  const picker = (open: boolean) => <StickerDrawer open={open} conversationId="group" onInsertToken={vi.fn()} onSendBuiltInSticker={vi.fn()} />;
+  const selectedCategory = () => screen.getByRole("group", { name: "表情分类" }).querySelector('button[aria-pressed="true"]');
+
+  it("opens empty default favorites on Emoji and holds that page through late library updates", () => {
+    localStorage.setItem(recentKey, JSON.stringify(["😊"]));
+    const { rerender } = render(picker(true));
+    expect(selectedCategory()).toHaveTextContent("Emoji");
+    expect(screen.getByTestId("recent-emojis-section")).toHaveTextContent("😊");
+    act(() => useEmoteStore.setState({ favoriteEmotes: [builtin] }));
+    expect(selectedCategory()).toHaveTextContent("Emoji");
+    rerender(picker(false));
+    rerender(picker(true));
+    expect(selectedCategory()).toHaveTextContent("收藏");
+    fireEvent.click(screen.getByText("Emoji"));
+    act(() => useEmoteStore.setState({ tabOrder: ["bili", "favorites", "emoji"] }));
+    expect(selectedCategory()).toHaveTextContent("Emoji");
+    fireEvent.click(screen.getByText("收藏"));
+    act(() => useEmoteStore.setState({ favoriteEmotes: [], tabOrder: [] }));
+    expect(selectedCategory()).toHaveTextContent("收藏");
+    expect(screen.getByRole("button", { name: "添加" })).toBeVisible();
+  });
+
+  it("respects an explicitly ordered first pack, even empty favorites, and disabled Emoji", () => {
+    const { rerender } = render(picker(false));
+    act(() => useEmoteStore.setState({ tabOrder: ["bili", "favorites"] }));
+    rerender(picker(true));
+    expect(selectedCategory()).toHaveTextContent("B站");
+    rerender(picker(false));
+    act(() => useEmoteStore.setState({ tabOrder: ["favorites", "emoji"] }));
+    rerender(picker(true));
+    expect(selectedCategory()).toHaveTextContent("收藏");
+    rerender(picker(false));
+    act(() => useEmoteStore.setState({
+      tabOrder: [],
+      settings: { enabledPackIds: ["bili"], availablePacks: [], clickImageEmoteToSend: true, replyAutoMention: false },
+    }));
+    rerender(picker(true));
+    expect(selectedCategory()).toHaveTextContent("收藏");
+    expect(screen.queryByText("Emoji")).toBeNull();
+  });
+
+  it("keeps the target under the user's finger until they leave the pack", () => {
+    const onInsertToken = vi.fn();
+    const view = (open: boolean) => (
+      <StickerDrawer open={open} conversationId="group" onInsertToken={onInsertToken} onSendBuiltInSticker={vi.fn()} />
+    );
+    const { rerender } = render(view(true));
+    fireEvent.click(screen.getByText("Emoji"));
+    const first = screen.getByText("😀");
+    fireEvent.click(first);
+    fireEvent.click(first);
+    expect(onInsertToken.mock.calls).toEqual([["😀"], ["😀"]]);
+    expect(screen.queryByTestId("recent-emojis-section")).toBeNull();
+    fireEvent.click(screen.getByText("😊"));
+    expect(JSON.parse(localStorage.getItem(recentKey)!)).toEqual(["😊", "😀"]);
+
+    rerender(view(false));
+    rerender(view(true));
+    const recent = screen.getByTestId("recent-emojis-section");
+    const glyphs = () => [...recent.querySelectorAll("button")].map((button) => button.textContent);
+    expect(glyphs()).toEqual(["😊", "😀"]);
+    fireEvent.click(recent.querySelectorAll("button")[1]);
+    expect(glyphs()).toEqual(["😊", "😀"]);
+    expect(JSON.parse(localStorage.getItem(recentKey)!)).toEqual(["😀", "😊"]);
+    fireEvent.click(screen.getByText("收藏"));
+    fireEvent.click(screen.getByText("Emoji"));
+    expect(screen.getByTestId("recent-emojis-section").querySelector("button")).toHaveTextContent("😀");
+  });
+
+  it("never reads workspace usage into private selections or writes them to storage", () => {
+    localStorage.setItem(recentKey, JSON.stringify(["😀"]));
+    useEmoteStore.setState({ favoriteEmotes: [builtin], tabOrder: ["favorites", "bili"] });
+    const view = (open: boolean) => <StickerDrawer open={open} onInsertToken={vi.fn()} onSendBuiltInSticker={vi.fn()} />;
+    const { rerender } = render(view(true));
+    expect(selectedCategory()).toHaveTextContent("Emoji");
+    expect(screen.queryByTestId("recent-emojis-section")).toBeNull();
+    expect(screen.queryByText("收藏")).toBeNull();
+    fireEvent.click(screen.getByText("😊"));
+    rerender(view(false));
+    rerender(view(true));
+    expect(screen.getByTestId("recent-emojis-section").querySelector("button")).toHaveTextContent("😊");
+    expect(JSON.parse(localStorage.getItem(recentKey)!)).toEqual(["😀"]);
+  });
+
+  it("keeps the selected pack active while moving it and resets the list on a category change", () => {
+    useWorkspaceStore.setState({ updateUserPreferences: vi.fn() });
+    render(<StickerDrawer open conversationId="group" onInsertToken={vi.fn()} onSendBuiltInSticker={vi.fn()} />);
+    const strip = screen.getByRole("group", { name: "表情分类" });
+    const emoji = screen.getByText("Emoji").closest("button")!;
+    fireEvent.click(emoji);
+    expect(emoji).toHaveAttribute("aria-pressed", "true");
+    const grid = screen.getByRole("region", { name: "表情列表" });
+    grid.scrollTop = 120;
+    fireEvent.click(screen.getByRole("button", { name: "调整表情栏顺序" }));
+    fireEvent.click(screen.getByRole("button", { name: "左移" }));
+    expect(strip.querySelector("button")).toBe(emoji);
+    expect(emoji).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByText("收藏"));
+    expect(screen.getByRole("region", { name: "表情列表" }).scrollTop).toBe(0);
+  });
 });
 
 describe("individual sticker favorites", () => {

@@ -127,7 +127,6 @@ export function BrandLogo({
 
   if (!withTile) return svgElement;
 
-  const tileRadius = Math.max(6, Math.round(pixelSize * 0.28));
   return (
     <div
       role={label ? "img" : undefined}
@@ -136,7 +135,7 @@ export function BrandLogo({
       style={{
         width: pixelSize,
         height: pixelSize,
-        borderRadius: tileRadius,
+        borderRadius: "max(6px, 28%)",
         background: "radial-gradient(120% 120% at 22% 15%, #1E2D45 0%, #0B111B 62%, #060A11 100%)",
         boxShadow:
           "inset 0 1px 1px rgba(255, 255, 255, 0.2), 0 8px 18px -6px rgba(6, 10, 17, 0.42)",

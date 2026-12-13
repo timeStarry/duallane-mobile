@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  BatteryCharging,
   Bell,
   Bot,
   Camera,
@@ -16,18 +15,20 @@ import {
   Moon,
   Palette,
   RefreshCw,
-  ShieldCheck,
   Smartphone,
   Sparkles,
   Sun,
-  Trash2,
 } from "lucide-react";
 import { Avatar } from "@/components/Avatar";
+import { PrivateRoomExitActions } from "@/components/PrivateRoomExitActions";
 import { BottomSheet } from "@/components/BottomSheet";
 import { MarkdownContent } from "@/components/MarkdownContent";
 import { nativeBridge, type BackgroundPushStatus } from "@/native/bridge";
 import { mobileApi } from "@/shared/api";
-import type { UserDeviceSummary } from "@/shared/card-kit";
+import { ToggleSwitch } from "@/components/ToggleSwitch";
+import { DeviceRegistrations } from "./DeviceRegistrations";
+import { EmailBindingSheet } from "./EmailBinding";
+import { NotificationPreferences } from "./NotificationPreferences";
 import { formatBytes } from "@/shared/format";
 import { useThemeStore } from "@/shared/theme-store";
 import { ACCENT_IDS, DESIGN_TOKENS } from "@/shared/tokens";
@@ -36,42 +37,10 @@ import { useEmoteStore } from "@/store/emote-store";
 import { useNavStore } from "@/store/nav-store";
 import { useWorkspaceStore } from "@/store/workspace-store";
 
-function ToggleSwitch({
-  checked,
-  disabled,
-  onChange,
-  ariaLabel,
-}: {
-  checked: boolean;
-  disabled?: boolean;
-  onChange: (next: boolean) => void;
-  ariaLabel: string;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={ariaLabel}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative w-11 h-6 rounded-full transition-colors duration-150 shrink-0 disabled:opacity-45 ${
-        checked ? "bg-[var(--dl-accent)]" : "bg-[var(--dl-card)] border border-[var(--dl-border)]"
-      }`}
-    >
-      <span
-        className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow-xs transition-transform duration-150 ${
-          checked ? "translate-x-5" : "translate-x-0"
-        }`}
-      />
-    </button>
-  );
-}
-
 export function MeTab() {
   const currentUser = useWorkspaceStore((s) => s.currentUser);
   const boundEmail = useWorkspaceStore((s) => s.boundEmail);
-  const setBoundEmailLocal = useWorkspaceStore((s) => s.setBoundEmailLocal);
+  const sessionEpoch = useWorkspaceStore((s) => s.sessionEpoch);
   const p2pRoom = useWorkspaceStore((s) => s.p2pRoom);
   const quotaUsedBytes = useWorkspaceStore((s) => s.quotaUsedBytes);
   const quotaLimitBytes = useWorkspaceStore((s) => s.quotaLimitBytes);
@@ -115,25 +84,13 @@ export function MeTab() {
   const resumePendingApkInstall = useUpdateStore((s) => s.resumePendingApkInstall);
 
   const [nicknameDraft, setNicknameDraft] = useState(currentUser?.displayName || "");
-  const [devices, setDevices] = useState<UserDeviceSummary[]>([]);
   const [savingProfile, setSavingProfile] = useState(false);
-
-  const [changingEmail, setChangingEmail] = useState(false);
-  const [emailDraft, setEmailDraft] = useState("");
-  const [emailCodeDraft, setEmailCodeDraft] = useState("");
-  const [emailChallengeId, setEmailChallengeId] = useState("");
-  const [emailCooldown, setEmailCooldown] = useState(0);
-  const [emailBusy, setEmailBusy] = useState(false);
 
   const [bgPushStatus, setBgPushStatus] = useState<BackgroundPushStatus>(() =>
     nativeBridge.getBackgroundPushStatus()
   );
-  const [offlineEmailEnabled, setOfflineEmailEnabled] = useState(false);
-  const [offlineEmailFieldKey, setOfflineEmailFieldKey] = useState("offlineEmailEnabled");
-  const [offlineEmailBusy, setOfflineEmailBusy] = useState(false);
 
   const snap = nativeBridge.getSessionSnapshot();
-  const isNative = nativeBridge.isNativeAndroid();
 
   const refreshPushStatus = useCallback(() => {
     setBgPushStatus(nativeBridge.getBackgroundPushStatus());
@@ -151,67 +108,6 @@ export function MeTab() {
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [refreshPushStatus]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void mobileApi
-      .getMyNotificationSettings()
-      .then((res) => {
-        if (!cancelled) {
-          setOfflineEmailEnabled(res.offlineEmailEnabled);
-          setOfflineEmailFieldKey(res.fieldKey);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (emailCooldown <= 0) return;
-    const timer = setInterval(() => {
-      setEmailCooldown((c) => (c > 1 ? c - 1 : 0));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [emailCooldown]);
-
-  useEffect(() => {
-    if (meSubSheet === "devices") {
-      void mobileApi
-        .listDevices()
-        .then((res) => setDevices(res.devices || []))
-        .catch(() => {});
-    }
-  }, [meSubSheet]);
-
-  const handleToggleKeepAlive = (next: boolean) => {
-    const updated = nativeBridge.setKeepAliveEnabled(next);
-    setBgPushStatus(updated);
-    showToast(next ? "已开启后台常驻实时连接" : "已关闭后台常驻守护", "info");
-  };
-
-  const handleToggleOfflineEmail = async (next: boolean) => {
-    if (offlineEmailBusy) return;
-    if (next && !boundEmail) {
-      showToast("请先绑定登录邮箱以接收离线通知", "warning");
-      openEmailSheet();
-      return;
-    }
-    const prev = offlineEmailEnabled;
-    setOfflineEmailEnabled(next);
-    setOfflineEmailBusy(true);
-    try {
-      const saved = await mobileApi.updateMyNotificationSettings(next, offlineEmailFieldKey);
-      setOfflineEmailEnabled(saved.offlineEmailEnabled);
-      showToast(next ? "离线邮件提醒已开启" : "离线邮件提醒已关闭", "success");
-    } catch {
-      setOfflineEmailEnabled(prev);
-      showToast("更新离线邮件提醒失败", "danger");
-    } finally {
-      setOfflineEmailBusy(false);
-    }
-  };
 
   const handleToggleReplyMention = async (next: boolean) => {
     try {
@@ -259,75 +155,7 @@ export function MeTab() {
     }
   };
 
-  const handleRevokeDevice = async (deviceId: string) => {
-    try {
-      await mobileApi.revokeDevice(deviceId);
-      setDevices((prev) => prev.filter((d) => d.id !== deviceId));
-      showToast("已移除该登录设备", "success");
-    } catch {
-      showToast("移除设备失败", "warning");
-    }
-  };
-
-  const openEmailSheet = () => {
-    setChangingEmail(!boundEmail);
-    setEmailDraft("");
-    setEmailCodeDraft("");
-    setEmailChallengeId("");
-    setMeSubSheet("email");
-  };
-
-  const handleSendBindCode = async () => {
-    const clean = emailDraft.trim();
-    if (!clean || !clean.includes("@")) {
-      showToast("请输入有效的邮箱地址", "warning");
-      return;
-    }
-    setEmailBusy(true);
-    try {
-      const res = await mobileApi.sendBindEmailCode(clean);
-      setEmailChallengeId(res.challengeId);
-      setEmailCooldown(Math.max(30, Number(res.cooldownSec || 60)));
-      showToast(`验证码已发送至 ${res.maskedEmail || clean}`, "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "发送验证码失败", "danger");
-    } finally {
-      setEmailBusy(false);
-    }
-  };
-
-  const handleConfirmBindEmail = async () => {
-    const clean = emailDraft.trim();
-    const code = emailCodeDraft.trim();
-    if (!clean || !emailChallengeId || code.length !== 6) return;
-    setEmailBusy(true);
-    try {
-      const res = await mobileApi.verifyBindEmail(emailChallengeId, code);
-      setBoundEmailLocal(res.email || clean);
-      setChangingEmail(false);
-      setMeSubSheet(null);
-      showToast("登录邮箱已绑定", "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "验证码校验失败", "danger");
-    } finally {
-      setEmailBusy(false);
-    }
-  };
-
-  const handleUnbindEmail = async () => {
-    setEmailBusy(true);
-    try {
-      await mobileApi.unbindAccountEmail();
-      setBoundEmailLocal("");
-      setOfflineEmailEnabled(false);
-      setChangingEmail(true);
-      showToast("已解绑登录邮箱", "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "解绑失败", "danger");
-    } finally {
-      setEmailBusy(false);
-    }
-  };
+  const openEmailSheet = () => setMeSubSheet("email");
 
   const activeCollapsedCount = [
     collapsePrefs.collapseImages,
@@ -335,11 +163,9 @@ export function MeTab() {
     collapsePrefs.collapseLongMessages,
   ].filter(Boolean).length;
 
-  const notificationSummary = !bgPushStatus.keepAliveEnabled
-    ? "已关闭守护"
-    : !bgPushStatus.notificationsGranted
-    ? "通知待开启"
-    : "常驻守护中";
+  const notificationSummary = !bgPushStatus.notificationsGranted
+    ? "系统通知未开"
+    : bgPushStatus.keepAliveEnabled ? "通知已开" : "后台连接已关";
 
   const readingSummary =
     activeCollapsedCount > 0 ? `已折叠 ${activeCollapsedCount} 类` : "默认直接展开";
@@ -369,7 +195,7 @@ export function MeTab() {
               src={currentUser?.avatarUrl}
               size={58}
             />
-            <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--dl-accent)] text-white flex items-center justify-center shadow-xs">
+            <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--dl-accent)] text-on-accent flex items-center justify-center shadow-xs">
               <Camera size={12} />
             </span>
           </button>
@@ -454,7 +280,7 @@ export function MeTab() {
           >
             <Bell size={19} className="text-[var(--dl-accent)] shrink-0" />
             <span className="flex-1 text-[15px] font-medium text-[var(--dl-text)]">
-              消息通知与后台常驻
+              消息通知与后台连接
             </span>
             <span className="text-[12px] text-[var(--dl-text-muted)] shrink-0">
               {notificationSummary}
@@ -502,7 +328,7 @@ export function MeTab() {
               登录邮箱
             </span>
             <span className="text-[12px] text-[var(--dl-text-muted)] truncate max-w-[150px]">
-              {boundEmail || "未自定义"}
+              {boundEmail || "未绑定"}
             </span>
             <ChevronRight size={17} className="text-[var(--dl-text-muted)] shrink-0" />
           </button>
@@ -514,7 +340,7 @@ export function MeTab() {
           >
             <Laptop size={19} className="text-[var(--dl-accent)] shrink-0" />
             <span className="flex-1 text-[15px] font-medium text-[var(--dl-text)]">
-              在线设备与会话管理
+              设备登记
             </span>
             <ChevronRight size={17} className="text-[var(--dl-text-muted)] shrink-0" />
           </button>
@@ -550,7 +376,7 @@ export function MeTab() {
         {/* 4. Sign Out Action */}
         <button
           type="button"
-          onClick={() => void logout()}
+          onClick={() => p2pRoom ? setMeSubSheet("logout") : void logout()}
           className="w-full py-3.5 rounded-[20px] bg-[var(--dl-surface)] border border-[var(--dl-border)] text-rose-600 dark:text-rose-400 font-semibold text-[14.5px] flex items-center justify-center gap-2 shadow-2xs active:opacity-80 transition-opacity duration-150"
         >
           <LogOut size={17} />
@@ -558,103 +384,17 @@ export function MeTab() {
         </button>
       </div>
 
+      <BottomSheet open={meSubSheet === "logout"} title="退出账号并离开直连房间？" onClose={() => setMeSubSheet(null)}>
+        <PrivateRoomExitActions confirmLabel="退出并清空" onCancel={() => setMeSubSheet(null)} onConfirm={() => void logout()} />
+      </BottomSheet>
+
       {/* Secondary Sheet: Notifications & Background Keep-Alive */}
       <BottomSheet
         open={meSubSheet === "notifications"}
         onClose={() => setMeSubSheet(null)}
-        title="消息通知与后台常驻"
-        subtitle="管理后台实时推送守护与离线邮件兜底"
+        title="消息通知与后台连接"
       >
-        <div className="p-4 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-[14px] font-medium text-[var(--dl-text)]">
-                后台常驻实时连接
-              </div>
-              <div className="text-[11.5px] text-[var(--dl-text-muted)] mt-0.5">
-                静音守护连接，锁屏或切换网络时即时送达消息
-              </div>
-            </div>
-            <ToggleSwitch
-              checked={bgPushStatus.keepAliveEnabled}
-              onChange={handleToggleKeepAlive}
-              ariaLabel="后台常驻实时连接"
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-3 pt-3 border-t border-[var(--dl-border)]/60">
-            <div className="min-w-0 flex items-center gap-2.5">
-              <ShieldCheck size={17} className="text-[var(--dl-accent)] shrink-0" />
-              <div className="min-w-0">
-                <div className="text-[14px] font-medium text-[var(--dl-text)]">系统通知权限</div>
-                <div className="text-[11.5px] text-[var(--dl-text-muted)] mt-0.5">
-                  在后台收到新消息或 @提及 时弹出系统通知
-                </div>
-              </div>
-            </div>
-            {bgPushStatus.notificationsGranted ? (
-              <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 text-[11px] font-semibold shrink-0">
-                已开启
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={() => nativeBridge.requestNotificationPermission()}
-                className="px-3 py-1.5 rounded-xl bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] text-[12px] font-semibold shrink-0 active:opacity-80 transition-opacity duration-150"
-              >
-                去开启
-              </button>
-            )}
-          </div>
-
-          {isNative && (
-            <div className="flex items-center justify-between gap-3 pt-3 border-t border-[var(--dl-border)]/60">
-              <div className="min-w-0 flex items-center gap-2.5">
-                <BatteryCharging size={17} className="text-[var(--dl-accent)] shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-[14px] font-medium text-[var(--dl-text)]">
-                    加入省电白名单（防杀后台）
-                  </div>
-                  <div className="text-[11.5px] text-[var(--dl-text-muted)] mt-0.5">
-                    避免系统休眠冻结后台实时推送通道
-                  </div>
-                </div>
-              </div>
-              {bgPushStatus.ignoringBatteryOptimizations ? (
-                <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 text-[11px] font-semibold shrink-0">
-                  已豁免
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => nativeBridge.requestIgnoreBatteryOptimizations()}
-                  className="px-3 py-1.5 rounded-xl bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] text-[12px] font-semibold shrink-0 active:opacity-80 transition-opacity duration-150"
-                >
-                  一键加入
-                </button>
-              )}
-            </div>
-          )}
-
-          <div className="flex items-center justify-between gap-3 pt-3 border-t border-[var(--dl-border)]/60">
-            <div className="min-w-0">
-              <div className="text-[14px] font-medium text-[var(--dl-text)]">
-                离线邮件提醒
-              </div>
-              <div className="text-[11.5px] text-[var(--dl-text-muted)] truncate mt-0.5">
-                {boundEmail
-                  ? `全端离线时发送提醒至 ${boundEmail}`
-                  : "绑定登录邮箱后可开启离线邮件兜底提醒"}
-              </div>
-            </div>
-            <ToggleSwitch
-              checked={offlineEmailEnabled}
-              disabled={offlineEmailBusy}
-              onChange={(next) => void handleToggleOfflineEmail(next)}
-              ariaLabel="离线邮件提醒"
-            />
-          </div>
-        </div>
+        <NotificationPreferences status={bgPushStatus} onStatus={setBgPushStatus} onBindEmail={openEmailSheet} />
       </BottomSheet>
 
       {/* Secondary Sheet: Chat Reading & Auto-Collapse */}
@@ -845,7 +585,7 @@ export function MeTab() {
               type="button"
               disabled={savingProfile}
               onClick={() => void handleSaveNickname()}
-              className="px-4 py-2 rounded-xl bg-[var(--dl-accent)] text-white text-[13px] font-semibold"
+              className="px-4 py-2 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[13px] font-semibold"
             >
               {savingProfile ? "保存中…" : "保存昵称"}
             </button>
@@ -853,164 +593,14 @@ export function MeTab() {
         </div>
       </BottomSheet>
 
-      {/* Bound Login Email Sheet */}
-      <BottomSheet
-        open={meSubSheet === "email"}
-        onClose={() => setMeSubSheet(null)}
-        title="登录邮箱"
-        subtitle="未绑定时使用 GitHub 已验证的主邮箱"
-      >
-        <div className="p-4 space-y-4">
-          {boundEmail && !changingEmail ? (
-            <div className="space-y-3">
-              <div className="p-3.5 rounded-2xl bg-[var(--dl-card)] flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-[11px] text-[var(--dl-text-muted)]">当前绑定邮箱</div>
-                  <div className="text-[14.5px] font-semibold text-[var(--dl-text)] truncate mt-0.5">
-                    {boundEmail}
-                  </div>
-                </div>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 text-[11px] font-semibold shrink-0">
-                  已绑定
-                </span>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  disabled={emailBusy}
-                  onClick={() => {
-                    setChangingEmail(true);
-                    setEmailDraft("");
-                    setEmailCodeDraft("");
-                    setEmailChallengeId("");
-                  }}
-                  className="py-2.5 rounded-xl bg-[var(--dl-card)] text-[var(--dl-text)] text-[13px] font-semibold"
-                >
-                  更换邮箱
-                </button>
-                <button
-                  type="button"
-                  disabled={emailBusy}
-                  onClick={() => void handleUnbindEmail()}
-                  className="py-2.5 rounded-xl bg-rose-500/12 text-rose-600 dark:text-rose-400 text-[13px] font-semibold"
-                >
-                  {emailBusy ? "处理中…" : "解绑邮箱"}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              <div>
-                <label className="block text-[12px] font-medium text-[var(--dl-text-muted)] mb-1.5">
-                  邮箱地址
-                </label>
-                <input
-                  type="email"
-                  value={emailDraft}
-                  onChange={(e) => {
-                    setEmailDraft(e.target.value);
-                    setEmailChallengeId("");
-                  }}
-                  placeholder="name@example.com"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--dl-card)] border border-[var(--dl-border)] text-[14px] text-[var(--dl-text)] outline-none focus:border-[var(--dl-accent)]"
-                />
-              </div>
+      <EmailBindingSheet key={`${sessionEpoch}:${currentUser?.id}`} owner={currentUser?.id} epoch={sessionEpoch} />
 
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={emailCodeDraft}
-                  onChange={(e) =>
-                    setEmailCodeDraft(e.target.value.replace(/\D/g, "").slice(0, 6))
-                  }
-                  placeholder="6 位数字验证码"
-                  className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-[var(--dl-card)] border border-[var(--dl-border)] text-[14px] font-mono tabular-nums tracking-widest text-[var(--dl-text)] outline-none focus:border-[var(--dl-accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={emailBusy || emailCooldown > 0 || !emailDraft.trim()}
-                  onClick={() => void handleSendBindCode()}
-                  className="px-3.5 py-2.5 rounded-xl bg-[var(--dl-card)] border border-[var(--dl-border)] text-[12.5px] font-semibold text-[var(--dl-accent)] tabular-nums shrink-0 disabled:opacity-50"
-                >
-                  {emailCooldown > 0 ? `${emailCooldown}s` : "获取验证码"}
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2 pt-1">
-                {boundEmail && (
-                  <button
-                    type="button"
-                    onClick={() => setChangingEmail(false)}
-                    className="px-3.5 py-2.5 rounded-xl bg-[var(--dl-card)] text-[13px] font-medium text-[var(--dl-text-muted)]"
-                  >
-                    取消
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={
-                    emailBusy ||
-                    !emailDraft.trim() ||
-                    !emailChallengeId ||
-                    emailCodeDraft.trim().length !== 6
-                  }
-                  onClick={() => void handleConfirmBindEmail()}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-[var(--dl-accent)] text-white text-[13.5px] font-semibold disabled:opacity-50"
-                >
-                  {emailBusy ? "校验中…" : "确认绑定"}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </BottomSheet>
-
-      {/* Active Devices Sheet */}
       <BottomSheet
         open={meSubSheet === "devices"}
         onClose={() => setMeSubSheet(null)}
-        title="已登录设备管理"
-        subtitle="可随时吊销其他终端的访问会话"
+        title="设备登记"
       >
-        <div className="p-4 space-y-2.5">
-          {devices.length === 0 ? (
-            <div className="py-8 text-center text-[13px] text-[var(--dl-text-muted)]">
-              当前仅本机在线
-            </div>
-          ) : (
-            devices.map((d) => (
-              <div
-                key={d.id}
-                className="p-3.5 rounded-2xl bg-[var(--dl-card)] flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <div className="text-[14px] font-semibold text-[var(--dl-text)] truncate">
-                    {d.deviceName || d.platform}
-                    {d.current && (
-                      <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
-                        本机
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[11px] text-[var(--dl-text-muted)] mt-0.5 tabular-nums">
-                    最近活跃：{new Date(d.lastActiveAt).toLocaleString("zh-CN")}
-                  </div>
-                </div>
-                {!d.current && (
-                  <button
-                    type="button"
-                    onClick={() => void handleRevokeDevice(d.id)}
-                    className="p-2 rounded-xl text-rose-500 active:bg-rose-500/10"
-                  >
-                    <Trash2 size={16} />
-                  </button>
-                )}
-              </div>
-            ))
-          )}
-        </div>
+        {meSubSheet === "devices" && <DeviceRegistrations />}
       </BottomSheet>
 
       {/* Check for Updates Sheet */}
@@ -1021,7 +611,7 @@ export function MeTab() {
         subtitle={`界面 v${snap.appVersion} · Android v${snap.nativeVersion || snap.appVersion} (${snap.versionCode}) · ${snap.apiOrigin.replace(
           /^https?:\/\//,
           ""
-        )}${snap.otaActive ? " · 热更生效中" : ""}`}
+        )}${snap.otaActive ? " · 已应用界面更新" : ""}`}
       >
         <div className="p-4 space-y-4">
           {checkingUpdate ? (
@@ -1048,8 +638,8 @@ export function MeTab() {
                         </span>
                         {hasUpdate ? (
                           recommendedMode === "ota" ? (
-                            <span className="px-2 py-0.5 rounded-full bg-[var(--dl-accent)] text-white text-[10px] font-semibold">
-                              支持秒级热更
+                            <span className="px-2 py-0.5 rounded-full bg-[var(--dl-accent)] text-on-accent text-[10px] font-semibold">
+                              无需安装
                             </span>
                           ) : (
                             <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-semibold">
@@ -1065,7 +655,7 @@ export function MeTab() {
                       <div className="text-[11px] text-[var(--dl-text-muted)] mt-1 tabular-nums">
                         最新版本 v{latestRelease.version}
                         {recommendedMode === "ota" && latestRelease.ota?.byteSize
-                          ? ` · 热更包 ${formatBytes(latestRelease.ota.byteSize)}`
+                          ? ` · 界面更新 ${formatBytes(latestRelease.ota.byteSize)}`
                           : latestRelease.apkSizeBytes > 0
                           ? ` · 安装包 ${formatBytes(latestRelease.apkSizeBytes)}`
                           : ""}
@@ -1096,7 +686,7 @@ export function MeTab() {
                           {updateProgress.phase === "verifying"
                             ? "正在校验完整性摘要…"
                             : installKind === "ota"
-                            ? "正在应用内拉取秒级热更包…"
+                            ? "正在下载界面更新…"
                             : "正在应用内下载更新安装包…"}
                         </span>
                         <span className="font-mono text-[11px] text-[var(--dl-accent)] font-semibold tabular-nums">
@@ -1121,20 +711,20 @@ export function MeTab() {
                     <div className="space-y-2">
                       <button
                         type="button"
-                        disabled={installingUpdate}
+                        disabled={installingUpdate || otaStagedBundleId === latestRelease.ota.bundleId}
                         onClick={async () => {
                           const res = await performOtaUpdate(true);
                           if (!res.ok && res.error) {
                             showToast(res.error, "danger");
                           }
                         }}
-                        className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-white font-semibold text-[14px] flex items-center justify-center gap-2 disabled:opacity-55 active:opacity-90 transition-opacity duration-150"
+                        className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[14px] flex items-center justify-center gap-2 disabled:opacity-55 active:opacity-90 transition-opacity duration-150"
                       >
                         <Sparkles size={16} />
                         <span>
                           {otaStagedBundleId === latestRelease.ota.bundleId
-                            ? "热更已就绪 · 立即秒级生效（免安装）"
-                            : `立即秒级热更（免安装${
+                            ? (p2pRoom ? "界面更新已就绪，离开直连后空闲时应用" : "界面更新已就绪，空闲时自动应用")
+                            : `下载界面更新（免安装${
                                 latestRelease.ota.byteSize > 0
                                   ? ` · ${formatBytes(latestRelease.ota.byteSize)}`
                                   : ""
@@ -1170,7 +760,7 @@ export function MeTab() {
                         <button
                           type="button"
                           onClick={() => void resumePendingApkInstall()}
-                          className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-white font-semibold text-[14px] flex items-center justify-center gap-2 active:opacity-90 transition-opacity duration-150"
+                          className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[14px] flex items-center justify-center gap-2 active:opacity-90 transition-opacity duration-150"
                         >
                           <Download size={16} />
                           <span>安装包已就绪 · 调起系统安装器</span>
@@ -1185,7 +775,7 @@ export function MeTab() {
                               showToast("请开启允许安装此来源应用，返回后自动安装", "info");
                             }
                           }}
-                          className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-white font-semibold text-[14px] flex items-center justify-center gap-2 disabled:opacity-55 active:opacity-90 transition-opacity duration-150"
+                          className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[14px] flex items-center justify-center gap-2 disabled:opacity-55 active:opacity-90 transition-opacity duration-150"
                         >
                           <Download size={16} />
                           <span>

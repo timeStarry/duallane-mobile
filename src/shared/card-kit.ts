@@ -103,6 +103,8 @@ export interface UserDeviceSummary {
   platform: string;
   deviceName: string;
   lastActiveAt: string;
-  createdAt: string;
+  createdAt?: string;
+  appVersion?: string;
+  revokedAt?: string | null;
   current?: boolean;
 }

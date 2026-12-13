@@ -102,6 +102,7 @@ export interface SearchFileHit {
   byteSize: number;
   conversationId?: string;
   sourceMessageId?: string;
+  threadRootId?: string;
   width?: number;
   height?: number;
   thumbHash?: string;
@@ -361,9 +362,57 @@ export interface BoundEmailStatusDTO {
   verifiedAt?: string;
 }
 
+const emailEnabledKeys = [
+  "enabled", "offlineEmailEnabled", "emailEnabled", "offlineEmail", "emailOfflineEnabled", "offlineEmailNotifications",
+] as const;
+
 export interface MyNotificationSettingsDTO {
   offlineEmailEnabled: boolean;
   fieldKey: string;
+  // Missing on legacy servers. An explicit null means there is no verified destination.
+  recipient?: string | null;
+  mailAvailable?: boolean;
+  immediateEnabled?: boolean;
+  digestEnabled?: boolean;
+}
+
+export function maskedRecipient(email: string): string {
+  const at = email.lastIndexOf("@");
+  return at > 0 ? email.slice(0, 1) + "***" + email.slice(at) : "已验证邮箱";
+}
+
+function readNotificationSettings(
+  raw: Record<string, unknown>,
+  changed?: { key: string; value: boolean },
+): MyNotificationSettingsDTO {
+  const data = [raw.notifications, raw.settings].find((value): value is Record<string, unknown> =>
+    !!value && typeof value === "object" && !Array.isArray(value)) ?? raw;
+  const fieldKey = emailEnabledKeys.find((k) => typeof data[k] === "boolean");
+  if (!fieldKey || (changed && data[changed.key] !== changed.value)) {
+    throw new ApiClientError("notifications.unconfirmed", "未能确认邮件设置", 502);
+  }
+  const result: MyNotificationSettingsDTO = { fieldKey, offlineEmailEnabled: data[fieldKey] as boolean };
+  if ("email" in data || "maskedEmail" in data || data.emailVerified === false) {
+    const label = typeof data.maskedEmail === "string" && data.maskedEmail.trim()
+      ? data.maskedEmail.trim()
+      : typeof data.email === "string" && data.email.trim() ? maskedRecipient(data.email.trim()) : null;
+    result.recipient = data.emailVerified === false ? null : label;
+  }
+  for (const key of ["mailAvailable", "immediateEnabled", "digestEnabled"] as const) {
+    if (typeof data[key] === "boolean") result[key] = data[key];
+  }
+  return result;
+}
+
+async function emailChallenge(path: string, email: string): Promise<EmailChallengeSummaryDTO> {
+  const result = await requestJSON<EmailChallengeSummaryDTO & { resendAfterSeconds?: number }>(
+    path, { method: "POST", body: JSON.stringify({ email }) }
+  );
+  if (typeof result.challengeId !== "string" || !result.challengeId.trim()) {
+    throw new ApiClientError("response.invalid_challenge", "未能获取验证码，请重试", 502);
+  }
+  const delay = result.resendAfterSeconds ?? result.cooldownSec;
+  return { ...result, cooldownSec: Number.isFinite(delay) && delay > 0 ? delay : 60 };
 }
 
 export const mobileApi = {
@@ -477,10 +526,13 @@ export const mobileApi = {
     });
   },
 
-  editMessage: (messageId: string, plainText: string) =>
-    requestJSON<{ ok: boolean }>(`/api/v1/messages/${encodeURIComponent(messageId)}`, {
+  editMessage: (messageId: string, plainText: string, edit: {
+    expectedEditedAt: string;
+    blocks?: import("./chat-navigation").ComposerContentBlock[];
+  }) =>
+    requestJSON<{ ok: boolean; editedAt?: string; plainText?: string }>(`/api/v1/messages/${encodeURIComponent(messageId)}`, {
       method: "PATCH",
-      body: JSON.stringify({ plainText }),
+      body: JSON.stringify({ plainText, expectedEditedAt: edit.expectedEditedAt, blocks: edit.blocks }),
     }),
 
   recallMessage: (messageId: string, reason?: string) =>
@@ -651,48 +703,21 @@ export const mobileApi = {
     });
   },
 
-  getMyNotificationSettings: async (): Promise<MyNotificationSettingsDTO> => {
-    const raw = await requestJSON<Record<string, unknown>>("/api/workspace/me/notifications");
-    const container =
-      raw.notifications && typeof raw.notifications === "object" && !Array.isArray(raw.notifications)
-        ? (raw.notifications as Record<string, unknown>)
-        : raw.settings && typeof raw.settings === "object" && !Array.isArray(raw.settings)
-        ? (raw.settings as Record<string, unknown>)
-        : raw;
-    const candidateKeys = [
-      "offlineEmailEnabled",
-      "emailEnabled",
-      "offlineEmail",
-      "emailOfflineEnabled",
-      "offlineEmailNotifications",
-      "enabled",
-    ];
-    for (const k of candidateKeys) {
-      if (typeof container[k] === "boolean") {
-        return { offlineEmailEnabled: container[k] as boolean, fieldKey: k };
-      }
-    }
-    return { offlineEmailEnabled: false, fieldKey: "offlineEmailEnabled" };
-  },
+  getMyNotificationSettings: async (): Promise<MyNotificationSettingsDTO> =>
+    readNotificationSettings(await requestJSON<Record<string, unknown>>("/api/workspace/me/notifications")),
 
   updateMyNotificationSettings: async (
-    offlineEmailEnabled: boolean,
-    fieldKey = "offlineEmailEnabled"
+    value: boolean,
+    key = "enabled",
   ): Promise<MyNotificationSettingsDTO> => {
-    const key = fieldKey || "offlineEmailEnabled";
+    if (!emailEnabledKeys.some((candidate) => candidate === key) && key !== "immediateEnabled" && key !== "digestEnabled") {
+      throw new ApiClientError("notifications.unsupported", "不支持此邮件设置", 400);
+    }
     const raw = await requestJSON<Record<string, unknown>>("/api/workspace/me/notifications", {
       method: "PATCH",
-      body: JSON.stringify({ [key]: offlineEmailEnabled }),
+      body: JSON.stringify({ [key]: value }),
     });
-    const container =
-      raw.notifications && typeof raw.notifications === "object" && !Array.isArray(raw.notifications)
-        ? (raw.notifications as Record<string, unknown>)
-        : raw.settings && typeof raw.settings === "object" && !Array.isArray(raw.settings)
-        ? (raw.settings as Record<string, unknown>)
-        : raw;
-    const resolved =
-      typeof container[key] === "boolean" ? (container[key] as boolean) : offlineEmailEnabled;
-    return { offlineEmailEnabled: resolved, fieldKey: key };
+    return readNotificationSettings(raw, { key, value });
   },
 
   sendConversationTyping: (conversationId: string, state: "typing" | "thinking" = "typing") =>
@@ -755,28 +780,26 @@ export const mobileApi = {
       body: JSON.stringify({ id }),
     }),
 
-  sendBindEmailCode: (email: string) =>
-    requestJSON<EmailChallengeSummaryDTO>("/api/v1/account/email/send-code", {
-      method: "POST",
-      body: JSON.stringify({ email }),
-    }),
+  sendBindEmailCode: (email: string) => emailChallenge("/api/v1/account/email/send-code", email),
 
-  verifyBindEmail: (challengeId: string, code: string) =>
-    requestJSON<BoundEmailStatusDTO>("/api/v1/account/email/verify", {
-      method: "POST",
-      body: JSON.stringify({ challengeId, code }),
-    }),
+  verifyBindEmail: async (challengeId: string, code: string): Promise<BoundEmailStatusDTO> => {
+    const result = await requestJSON<Partial<BoundEmailStatusDTO> & { boundEmail?: string }>(
+      "/api/v1/account/email/verify", { method: "POST", body: JSON.stringify({ challengeId, code }) }
+    );
+    // Go v1 returns the normalized address. Older servers acknowledged the write with bound/email.
+    const email = result.boundEmail ?? result.email;
+    if (result.bound === false || (result.bound !== true && !(typeof email === "string" && email.trim()))) {
+      throw new ApiClientError("response.invalid_binding", "未能确认绑定结果，请重试", 502);
+    }
+    return { bound: true, email: typeof email === "string" ? email.trim() : undefined, verifiedAt: result.verifiedAt };
+  },
 
   unbindAccountEmail: () =>
     requestJSON<{ ok: boolean }>("/api/v1/account/email", {
       method: "DELETE",
     }),
 
-  sendLoginEmailCode: (email: string) =>
-    requestJSON<EmailChallengeSummaryDTO>("/api/v1/auth/email/send-code", {
-      method: "POST",
-      body: JSON.stringify({ email }),
-    }),
+  sendLoginEmailCode: (email: string) => emailChallenge("/api/v1/auth/email/send-code", email),
 
   verifyLoginEmail: (email: string, challengeId: string, code: string) =>
     nativeBridge.loginWithEmailCode(email, challengeId, code),

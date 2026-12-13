@@ -24,7 +24,8 @@ import {
 import { Avatar, BOT_AVATAR_COLORS } from "@/components/Avatar";
 import { BottomSheet } from "@/components/BottomSheet";
 import { BotGroupRequests } from "@/components/BotGroupRequests";
-import { nativeBridge } from "@/native/bridge";
+import { nativeBridge, type PickedNativeFile } from "@/native/bridge";
+import { beginMobileWrite } from "@/shared/activity";
 import {
   mobileApi,
   type BotConnectionInfo,
@@ -40,7 +41,7 @@ import {
   parseBotAccessPolicy, privateAssistantGroupPolicy, validateBotAccessPolicy, withBotAccessPolicy,
   type BotAccessPolicy, type BotPolicyAudience, type BotGroupAudience,
 } from "@/shared/bot-policy";
-import { useEmoteStore } from "@/store/emote-store";
+import { captureLibrarySession, useEmoteStore } from "@/store/emote-store";
 import { useNavStore } from "@/store/nav-store";
 import { useWorkspaceStore } from "@/store/workspace-store";
 
@@ -339,44 +340,50 @@ export function StickerAndBotSheets() {
       .catch(() => showToast("配对请求已过期或无效", "warning"));
   }, [botSetupSessionId, showToast]);
 
-  const handleUploadFavoriteStickers = async () => {
-    const picked = await nativeBridge.pickMedia("image", true);
-    if (picked.length === 0) return;
+  const pickStickers = async (pack?: string) => {
+    if (studioBusy) return;
+    const current = captureLibrarySession();
+    const release = beginMobileWrite();
+    let picked: PickedNativeFile[] = [];
     setStudioBusy(true);
     try {
-      await uploadStickers(picked.map((f) => f.id));
-      showToast(`已上传 ${picked.length} 枚收藏贴纸`, "success");
+      picked = await nativeBridge.pickMedia("image", true);
+      if (!picked.length || !current()) return;
+      const ids = picked.map((file) => file.id);
+      if (pack) {
+        await createPackWithFiles(pack, ids);
+        if (!current()) return;
+        setPackName("");
+        showToast("表情包合集已创建", "success");
+      } else {
+        const uploaded = await uploadStickers(ids);
+        if (current()) showToast(`已上传 ${uploaded.length} 枚收藏贴纸`, "success");
+      }
     } catch {
-      showToast("贴纸上传失败", "danger");
+      if (current()) showToast(pack ? "创建表情包失败" : "贴纸上传失败", "danger");
     } finally {
+      for (const file of picked) nativeBridge.releasePickedFile(file);
+      release();
       setStudioBusy(false);
     }
   };
 
-  const handleCreatePack = async () => {
+  const handleUploadFavoriteStickers = () => pickStickers();
+  const handleCreatePack = () => {
     if (!packName.trim()) {
       showToast("请先输入表情包名称", "warning");
       return;
     }
-    const picked = await nativeBridge.pickMedia("image", true);
-    if (picked.length === 0) return;
-    setStudioBusy(true);
-    try {
-      await createPackWithFiles(packName.trim(), picked.map((f) => f.id));
-      setPackName("");
-      showToast("表情包合集已创建", "success");
-    } catch {
-      showToast("创建表情包失败", "danger");
-    } finally {
-      setStudioBusy(false);
-    }
+    return pickStickers(packName.trim());
   };
 
   const handleSharePack = async (collectionId: string) => {
+    const epoch = useWorkspaceStore.getState().sessionEpoch;
     try {
       const res = await mobileApi.createEmoteCollectionShare(collectionId);
+      if (useWorkspaceStore.getState().sessionEpoch !== epoch || useNavStore.getState().activeChatId !== activeChatId) return;
       if (activeChatId) {
-        await sendStickerPackShare(activeChatId, res.share);
+        if (!await sendStickerPackShare(activeChatId, res.share)) return;
         setStickerStudioOpen(false);
         showToast("已分享表情包卡片到当前会话", "success");
       } else {
@@ -384,6 +391,7 @@ export function StickerAndBotSheets() {
         nativeBridge.shareText("分享 DualLane 表情包", `${origin}${res.share.sharePath}`);
       }
     } catch {
+      if (useWorkspaceStore.getState().sessionEpoch !== epoch) return;
       showToast("生成表情包分享失败", "warning");
     }
   };
@@ -483,7 +491,7 @@ export function StickerAndBotSheets() {
                 type="button"
                 disabled={studioBusy}
                 onClick={() => void handleCreatePack()}
-                className="px-3.5 py-2 rounded-xl bg-[var(--dl-accent)] text-white text-[12px] font-semibold flex items-center gap-1 shrink-0"
+                className="px-3.5 py-2 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[12px] font-semibold flex items-center gap-1 shrink-0"
               >
                 <Plus size={14} /> 选图建包
               </button>
@@ -607,7 +615,7 @@ export function StickerAndBotSheets() {
               type="button"
               disabled={importingPack}
               onClick={() => void handleImportSharedPack()}
-              className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-white font-semibold text-[15px] flex items-center justify-center gap-2"
+              className="w-full py-3 rounded-2xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[15px] flex items-center justify-center gap-2"
             >
               <Check size={17} />
               <span>
@@ -655,7 +663,7 @@ export function StickerAndBotSheets() {
                       showToast(err instanceof Error ? err.message : "创建机器人失败", "warning");
                     }
                   }}
-                  className="px-4 py-2.5 rounded-xl bg-[var(--dl-accent)] text-white text-[13px] font-semibold shrink-0 active:opacity-85 transition-opacity duration-150"
+                  className="px-4 py-2.5 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[13px] font-semibold shrink-0 active:opacity-85 transition-opacity duration-150"
                 >
                   创建
                 </button>
@@ -775,7 +783,7 @@ export function StickerAndBotSheets() {
                         showToast("下发升级通知失败", "warning");
                       }
                     }}
-                    className="px-3 py-1.5 rounded-xl bg-[var(--dl-accent)] text-white text-[12px] font-semibold flex items-center gap-1 shrink-0 active:opacity-85 transition-opacity duration-150"
+                    className="px-3 py-1.5 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[12px] font-semibold flex items-center gap-1 shrink-0 active:opacity-85 transition-opacity duration-150"
                   >
                     <ArrowUpCircle size={13} /> 立即热更
                   </button>
@@ -787,7 +795,7 @@ export function StickerAndBotSheets() {
                 <button
                   type="button"
                   onClick={() => void handleOpenBotDirectChat()}
-                  className="p-3 rounded-2xl bg-[var(--dl-accent)] text-white font-semibold text-[13px] flex items-center justify-center gap-1.5 active:opacity-85 transition-opacity duration-150"
+                  className="p-3 rounded-2xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[13px] flex items-center justify-center gap-1.5 active:opacity-85 transition-opacity duration-150"
                 >
                   <MessageSquare size={15} />
                   <span>发起私聊</span>
@@ -894,7 +902,7 @@ export function StickerAndBotSheets() {
                               markCopiedKind("prompt");
                               showToast("配对指令已复制", "success");
                             }}
-                            className="px-3 py-1.5 rounded-xl bg-[var(--dl-accent)] text-white text-[12px] font-semibold flex items-center gap-1 active:opacity-85 transition-opacity duration-150"
+                            className="px-3 py-1.5 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[12px] font-semibold flex items-center gap-1 active:opacity-85 transition-opacity duration-150"
                           >
                             {copiedKind === "prompt" ? <Check size={13} /> : <Copy size={13} />}
                             <span>{copiedKind === "prompt" ? "已复制指令" : "再次复制指令"}</span>
@@ -958,7 +966,7 @@ export function StickerAndBotSheets() {
                               );
                             }
                           }}
-                          className="py-2 rounded-xl bg-[var(--dl-accent)] text-white font-semibold text-[12.5px] flex items-center justify-center gap-1 active:opacity-85 transition-opacity duration-150"
+                          className="py-2 rounded-xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[12.5px] flex items-center justify-center gap-1 active:opacity-85 transition-opacity duration-150"
                         >
                           <Check size={14} /> 确认授权
                         </button>
@@ -1367,7 +1375,7 @@ export function StickerAndBotSheets() {
                           color={selectedBotColor}
                           size={54}
                         />
-                        <span className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-[var(--dl-accent)] text-white flex items-center justify-center">
+                        <span className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-[var(--dl-accent)] text-on-accent flex items-center justify-center">
                           <Camera size={11} />
                         </span>
                       </button>
@@ -1433,7 +1441,7 @@ export function StickerAndBotSheets() {
                             showToast(err instanceof Error ? err.message : "保存失败", "warning");
                           }
                         }}
-                        className="w-full py-2.5 rounded-xl bg-[var(--dl-accent)] text-white text-[13px] font-semibold active:opacity-85 transition-opacity duration-150"
+                        className="w-full py-2.5 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[13px] font-semibold active:opacity-85 transition-opacity duration-150"
                       >
                         保存名称与简介
                       </button>
@@ -1657,7 +1665,7 @@ export function StickerAndBotSheets() {
                     showToast(err instanceof Error ? err.message : "确认授权失败", "warning");
                   }
                 }}
-                className="py-2.5 rounded-2xl bg-[var(--dl-accent)] text-white font-semibold text-[14px] flex items-center justify-center gap-1.5 active:opacity-85 transition-opacity duration-150"
+                className="py-2.5 rounded-2xl bg-[var(--dl-accent)] text-on-accent font-semibold text-[14px] flex items-center justify-center gap-1.5 active:opacity-85 transition-opacity duration-150"
               >
                 <Check size={16} /> 确认授权
               </button>
@@ -1796,7 +1804,7 @@ export function BotAccessPolicyEditor({ policy, members, botSources, onSave }: {
         {error && <p role="alert" className="text-[12px] text-[var(--dl-danger,#dc2626)]">{error}</p>}
         {saved && <p role="status" className="text-[12px] text-[var(--dl-text)]">独立权限已保存</p>}
         <button type="button" disabled={busy}
-          className="w-full p-3 rounded-xl bg-[var(--dl-accent)] text-white text-[13px] font-semibold disabled:opacity-50"
+          className="w-full p-3 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[13px] font-semibold disabled:opacity-50"
           onClick={async () => {
             if (busy) return;
             setError(""); setSaved(false);

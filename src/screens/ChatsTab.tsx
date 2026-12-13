@@ -5,17 +5,22 @@ import {
   BellOff,
   Bookmark,
   CheckCheck,
+  ChevronDown,
   ChevronRight,
-  CloudOff,
-  Loader2,
   Lock,
   MessageSquarePlus,
   Pin,
+  Paperclip,
   Plus,
   Search,
   Sparkles,
   Users,
 } from "lucide-react";
+import {
+  conversationFilters, conversationKinds, conversationRows, latestAttachmentCount, type ConversationFilter, type ConversationKindFilter,
+} from "@/store/conversation-list";
+import { ConnectionNotice } from "@/components/ConnectionNotice";
+import { LeaveGroupAction } from "@/components/LeaveGroupAction";
 import { Avatar } from "@/components/Avatar";
 import { BottomSheet } from "@/components/BottomSheet";
 import { BrandLogo } from "@/components/BrandLogo";
@@ -24,13 +29,25 @@ import { formatConversationPreviewText } from "@/shared/emotes";
 import { formatConversationTime } from "@/shared/format";
 import { useNavStore } from "@/store/nav-store";
 import {
-  computeTotalBadgeUnread,
   useWorkspaceStore,
   type ConversationNotificationLevel,
   type V1Conversation,
 } from "@/store/workspace-store";
 
-type ChatFilter = "all" | "unread" | "mention" | "group" | "bot";
+function AttachmentPreview({ conv, text }: { conv: V1Conversation; text: string }) {
+  const count = useWorkspaceStore((state) => latestAttachmentCount(conv, state.messagesByConv[conv.id]?.at(-1)));
+  const suffix = "[文件]".repeat(count);
+  if (!count || !text.endsWith(suffix)) return text;
+  const caption = text.slice(0, -suffix.length).trimEnd();
+  return (
+    <span className="flex min-w-0 items-center gap-1">
+      {caption && <span className="min-w-0 truncate">{caption}</span>}
+      <span className="inline-flex shrink-0 items-center gap-0.5">
+        <Paperclip aria-hidden="true" className="size-3" />{count} 个附件
+      </span>
+    </span>
+  );
+}
 
 export function ChatsTab() {
   const conversations = useWorkspaceStore((s) => s.conversations);
@@ -40,14 +57,12 @@ export function ChatsTab() {
   const currentUser = useWorkspaceStore((s) => s.currentUser);
   const drafts = useWorkspaceStore((s) => s.drafts);
   const typingByConv = useWorkspaceStore((s) => s.typingByConv);
-  const connectionStatus = useWorkspaceStore((s) => s.connectionStatus);
   const p2pRoom = useWorkspaceStore((s) => s.p2pRoom);
   const togglePinConversation = useWorkspaceStore((s) => s.togglePinConversation);
   const setConversationNotificationLevel = useWorkspaceStore(
     (s) => s.setConversationNotificationLevel
   );
   const markRead = useWorkspaceStore((s) => s.markRead);
-  const leaveGroup = useWorkspaceStore((s) => s.leaveGroup);
 
   const openChat = useNavStore((s) => s.openChat);
   const setSearchOpen = useNavStore((s) => s.setSearchOpen);
@@ -56,68 +71,30 @@ export function ChatsTab() {
   const setDirectOverlayOpen = useNavStore((s) => s.setDirectOverlayOpen);
   const showToast = useNavStore((s) => s.showToast);
 
-  const [filter, setFilter] = useState<ChatFilter>("all");
-  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
-  const [contextConvId, setContextConvId] = useState<string | null>(null);
-  const [showSyncPill, setShowSyncPill] = useState(false);
+  const [filter, setFilter] = useState<ConversationFilter>("all");
+  const [kind, setKind] = useState<ConversationKindFilter>("all");
+  const unfiltered = filter === "all" && kind === "all";
+  const chatMenu = useNavStore((s) => s.chatMenu);
+  const setChatMenu = useNavStore((s) => s.setChatMenu);
+  const contextConv = chatMenu?.kind === "conversation" ? conversations[chatMenu.id] : undefined;
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clearLongPress = () => {
-    if (longPressTimerRef.current) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-  };
-
-  // Debounce brief <350ms background delta syncs so warm app resumes feel seamless with zero flicker
+  const startPoint = useRef<{ clientX: number; clientY: number } | null>(null);
+  const suppressClick = useRef<string | null>(null);
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = null;
+    startPoint.current = null;
+  }, []);
+  useEffect(() => clearLongPress, [clearLongPress, filter, kind]);
   useEffect(() => {
-    if (connectionStatus !== "reconnecting") {
-      setShowSyncPill(false);
-      return;
+    if (chatMenu?.kind === "conversation" && (!contextConv || (contextConv.kind === "saved" && !contextConv.unreadCount))) {
+      setChatMenu(null);
     }
-    const timer = window.setTimeout(() => setShowSyncPill(true), 350);
-    return () => window.clearTimeout(timer);
-  }, [connectionStatus]);
+  }, [chatMenu, contextConv, setChatMenu]);
 
-  const contextConv = contextConvId ? conversations[contextConvId] || null : null;
-
-  const isBotDirect = useCallback(
-    (conv: V1Conversation) => {
-      if (conv.kind !== "direct") return false;
-      const peerId = conv.memberIds.find((id) => id !== currentUser?.id);
-      return Boolean(peerId && members[peerId]?.role === "bot");
-    },
-    [currentUser?.id, members]
-  );
-
-  const sortedConversations = useMemo(() => {
-    const pinnedSet = new Set(pinnedConversationIds);
-    const allIds = Array.from(new Set([...pinnedConversationIds, ...conversationOrder]));
-    const list = allIds
-      .map((id) => conversations[id])
-      .filter((c): c is V1Conversation => Boolean(c));
-
-    const filtered = list.filter((c) => {
-      if (filter === "unread") return c.unreadCount > 0;
-      if (filter === "mention") return c.mentionCount > 0;
-      if (filter === "group") return c.kind === "group";
-      if (filter === "bot") return isBotDirect(c);
-      return true;
-    });
-
-    return filtered.sort((a, b) => {
-      const aPinned = pinnedSet.has(a.id) ? 1 : 0;
-      const bPinned = pinnedSet.has(b.id) ? 1 : 0;
-      if (aPinned !== bPinned) return bPinned - aPinned;
-      const aTime = a.lastMessageAt ? Date.parse(a.lastMessageAt) : 0;
-      const bTime = b.lastMessageAt ? Date.parse(b.lastMessageAt) : 0;
-      return bTime - aTime;
-    });
-  }, [conversations, conversationOrder, pinnedConversationIds, filter, isBotDirect]);
-
-  const totalUnread = useMemo(
-    () => computeTotalBadgeUnread(conversations),
-    [conversations]
-  );
+  const sortedConversations = useMemo(() => conversationRows({
+    conversations, conversationOrder, pinnedConversationIds, members, currentUserId: currentUser?.id, filter, kind,
+  }), [conversations, conversationOrder, pinnedConversationIds, members, currentUser?.id, filter, kind]);
 
   const savedConv = useMemo(
     () => Object.values(conversations).find((c) => c.kind === "saved"),
@@ -165,18 +142,17 @@ export function ChatsTab() {
     level: ConversationNotificationLevel
   ) => {
     try {
-      await setConversationNotificationLevel(convId, level);
+      if (!await setConversationNotificationLevel(convId, level)) return;
       const label =
-        level === "muted" ? "免打扰" : level === "mentions" ? "仅 @我 提醒" : "全部消息提醒";
+        level === "muted" ? "免打扰" : level === "mentions" ? "仅 @我" : "全部提醒";
       showToast(`已设为「${label}」`, "success");
     } catch {
-      showToast("更新会话提醒设置失败", "danger");
+      showToast("提醒设置保存失败，请重试", "danger");
     }
   };
 
   return (
     <div className="h-full flex flex-col bg-[var(--dl-bg)]">
-      {/* Sticky Top App Bar (Feishu / Telegram Mobile Style) */}
       <header className="pt-[var(--safe-top)] bg-[var(--dl-surface)] dl-glass border-b border-[var(--dl-border)] shrink-0 z-20">
         <div className="h-13 px-4 flex items-center justify-between">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -186,23 +162,7 @@ export function ChatsTab() {
                 <h1 className="text-[17px] font-bold tracking-tight text-[var(--dl-text)]">
                   消息
                 </h1>
-                {totalUnread > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-[var(--dl-accent)] text-white text-[11px] font-semibold">
-                    {totalUnread > 99 ? "99+" : totalUnread}
-                  </span>
-                )}
-                {connectionStatus === "reconnecting" && showSyncPill && (
-                  <span className="px-2 py-0.5 rounded-full bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] text-[10.5px] font-medium flex items-center gap-1">
-                    <Loader2 size={10} className="animate-spin shrink-0" />
-                    <span>加载中…</span>
-                  </span>
-                )}
-                {connectionStatus === "offline" && (
-                  <span className="px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-600 dark:text-rose-300 text-[10.5px] font-medium flex items-center gap-1">
-                    <CloudOff size={10} className="shrink-0" />
-                    <span>未连接</span>
-                  </span>
-                )}
+                <ConnectionNotice compact />
               </div>
             </div>
           </div>
@@ -212,48 +172,40 @@ export function ChatsTab() {
               type="button"
               onClick={() => setSearchOpen(true)}
               aria-label="全局搜索"
-              className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--dl-text)] active:bg-[var(--dl-card)]"
+              className="size-11 rounded-full flex items-center justify-center text-[var(--dl-text)] active:bg-[var(--dl-card)]"
             >
               <Search size={19} />
             </button>
             <button
               type="button"
-              onClick={() => setPlusMenuOpen(true)}
+              onClick={() => setChatMenu({ kind: "create" })}
               aria-label="新建会话与快捷操作"
-              className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--dl-text)] active:bg-[var(--dl-card)]"
+              className="size-11 rounded-full flex items-center justify-center text-[var(--dl-text)] active:bg-[var(--dl-card)]"
             >
               <Plus size={21} />
             </button>
           </div>
         </div>
 
-        {/* Filter Chips */}
-        <div className="px-3.5 pb-2.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {(
-            [
-              { id: "all", label: "全部" },
-              { id: "unread", label: "未读" },
-              { id: "mention", label: "@我" },
-              { id: "group", label: "群聊" },
-              { id: "bot", label: "机器人" },
-            ] as const
-          ).map((f) => {
-            const active = filter === f.id;
-            return (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setFilter(f.id)}
-                className={`px-3 py-1 rounded-full text-[12px] font-medium whitespace-nowrap transition ${
-                  active
-                    ? "bg-[var(--dl-accent)] text-white shadow-2xs"
-                    : "bg-[var(--dl-card)] text-[var(--dl-text-muted)]"
-                }`}
-              >
-                {f.label}
-              </button>
-            );
-          })}
+        <div className="mx-3 mb-2 flex items-center gap-2">
+          <div role="radiogroup" aria-label="筛选对话" className="grid min-w-0 flex-1 grid-cols-3 gap-0.5 rounded-xl bg-soft p-1">
+            {conversationFilters.map(({ value, label }) => (
+              <label key={value} className="relative">
+                <input className="peer sr-only" type="radio" name="conversation-filter" checked={filter === value}
+                  onChange={() => setFilter(value)} />
+                <span className="flex h-11 items-center justify-center whitespace-nowrap rounded-lg text-[13px] font-medium text-muted peer-checked:bg-surface peer-checked:text-accent peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:outline-accent">
+                  {label}
+                </span>
+              </label>
+            ))}
+          </div>
+          <label className="relative flex h-[52px] shrink-0 items-center">
+            <select aria-label="会话类型" value={kind} onChange={(event) => setKind(event.target.value as ConversationKindFilter)}
+              className="h-full w-[100px] appearance-none rounded-xl border border-[var(--dl-border)] bg-surface pl-3 pr-7 text-[13px] font-medium text-text focus-visible:outline-2 focus-visible:outline-accent">
+              {conversationKinds.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+            </select>
+            <ChevronDown size={15} className="pointer-events-none absolute right-2.5 text-muted" />
+          </label>
         </div>
       </header>
 
@@ -277,34 +229,30 @@ export function ChatsTab() {
       <div className="flex-1 overflow-y-auto divide-y divide-[var(--dl-border)]/50">
         {sortedConversations.length === 0 ? (
           <div className="py-20 px-6 text-center">
-            <p className="text-[14px] font-medium text-[var(--dl-text-muted)]">
-              当前筛选下暂无会话
+            <p role="status" className="text-[14px] font-medium text-[var(--dl-text-muted)]">
+              {unfiltered ? "暂无会话" : "没有匹配的对话"}
             </p>
             <button
               type="button"
-              onClick={() => setCreateChatMode("group")}
-              className="mt-4 px-4 py-2 rounded-xl bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] text-[13px] font-semibold"
+              onClick={() => {
+                if (unfiltered) setCreateChatMode("group");
+                else {
+                  setFilter("all");
+                  setKind("all");
+                }
+              }}
+              className="mt-4 min-h-11 px-4 py-2 rounded-xl bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] text-[13px] font-semibold"
             >
-              发起新群聊
+              {unfiltered ? "发起新群聊" : "查看全部会话"}
             </button>
           </div>
         ) : (
-          sortedConversations.map((conv) => {
-            const isPinned = pinnedConversationIds.includes(conv.id);
+          sortedConversations.map(({ conv, displayTitle, directPeer, isBotDirect: botChat, isPinned }) => {
+            const hasMenu = conv.kind !== "saved" || conv.unreadCount > 0;
             const isMuted = conv.notificationLevel === "muted";
             const isMentionsOnly = conv.notificationLevel === "mentions";
             const draft = drafts[conv.id];
             const typers = typingByConv[conv.id] || [];
-            const botChat = isBotDirect(conv);
-            const peerId =
-              conv.kind === "direct"
-                ? conv.memberIds.find((id) => id !== currentUser?.id)
-                : undefined;
-            const directPeer = peerId ? members[peerId] : undefined;
-            const displayTitle =
-              conv.kind === "direct" && directPeer?.displayName
-                ? directPeer.displayName
-                : conv.title;
             const avatarKind =
               conv.kind === "saved"
                 ? "saved"
@@ -315,25 +263,55 @@ export function ChatsTab() {
                 : "user";
 
             return (
-              <div
+              <button
                 key={conv.id}
-                onClick={() => openChat(conv.id)}
-                onTouchStart={() => {
+                type="button"
+                data-conversation-id={conv.id}
+                aria-keyshortcuts={hasMenu ? "Shift+F10" : undefined}
+                aria-haspopup={hasMenu ? "dialog" : undefined}
+                onClick={(event) => {
+                  if (suppressClick.current === conv.id && event.detail !== 0) {
+                    suppressClick.current = null;
+                    return;
+                  }
+                  openChat(conv.id);
+                }}
+                onPointerDown={(event) => {
+                  if (!event.isPrimary || event.button !== 0) return;
+                  suppressClick.current = null;
                   clearLongPress();
+                  if (!hasMenu || event.pointerType === "mouse") return;
+                  const { clientX, clientY } = event;
+                  startPoint.current = { clientX, clientY };
                   longPressTimerRef.current = setTimeout(() => {
+                    if (!useWorkspaceStore.getState().conversations[conv.id]) return;
+                    suppressClick.current = conv.id;
                     nativeBridge.haptic("medium");
-                    setContextConvId(conv.id);
+                    setChatMenu({ kind: "conversation", id: conv.id });
                   }, 450);
                 }}
-                onTouchEnd={clearLongPress}
-                onTouchMove={clearLongPress}
-                onTouchCancel={clearLongPress}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setContextConvId(conv.id);
+                onPointerMove={(event) => {
+                  const start = startPoint.current;
+                  if (start && Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) > 10) {
+                    clearLongPress();
+                  }
                 }}
-                className={`px-4 py-3 flex items-center gap-3 active:bg-[var(--dl-card)] transition-colors select-none ${
-                  isPinned ? "bg-[var(--dl-card)]/35" : "bg-[var(--dl-surface)]"
+                onPointerUp={clearLongPress}
+                onPointerCancel={clearLongPress}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  clearLongPress();
+                  if (!hasMenu) return;
+                  suppressClick.current = conv.id;
+                  setChatMenu({ kind: "conversation", id: conv.id });
+                }}
+                onKeyDown={(event) => {
+                  if (!hasMenu || (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10"))) return;
+                  event.preventDefault();
+                  setChatMenu({ kind: "conversation", id: conv.id });
+                }}
+                className={`flex w-full select-none items-center gap-3 px-4 py-3 text-left transition-colors active:bg-soft ${
+                  isPinned ? "bg-accent-soft/50" : "bg-surface"
                 }`}
               >
                 <Avatar
@@ -372,7 +350,7 @@ export function ChatsTab() {
                       )}
                     </div>
                     <div className="flex items-center gap-1 text-[11px] text-[var(--dl-text-muted)] shrink-0">
-                      {isPinned && <Pin size={11} className="text-[var(--dl-accent)]" />}
+                      {isPinned && <Pin size={12} aria-label="已置顶会话" className="text-[var(--dl-accent)]" />}
                       <span>{formatConversationTime(conv.lastMessageAt)}</span>
                     </div>
                   </div>
@@ -387,29 +365,27 @@ export function ChatsTab() {
                         </span>
                       ) : draft?.text ? (
                         <span>
-                          <span className="text-rose-500 font-medium">[草稿] </span>
+                          <span className="text-warning font-semibold">[草稿] </span>
                           {draft.text}
                         </span>
+                      ) : conv.lastMessageText?.trimEnd().endsWith("[文件][文件]") ? (
+                        <AttachmentPreview conv={conv} text={formatRowPreview(conv)} />
                       ) : (
-                        <>
-                          {conv.mentionCount > 0 && (
-                            <span className="text-rose-500 font-semibold mr-1">[有人@我]</span>
-                          )}
-                          <span>{formatRowPreview(conv)}</span>
-                        </>
+                        formatRowPreview(conv)
                       )}
                     </div>
-
+                    {conv.mentionCount > 0 && (
+                      <span aria-label="有人 @我" className="flex h-5 shrink-0 items-center rounded-full bg-warning-soft px-1.5 text-warning">
+                        <AtSign size={12} />
+                      </span>
+                    )}
                     {conv.unreadCount > 0 && (
                       <span
                         data-testid={`conv-unread-${conv.id}`}
+                        aria-label={conv.unreadCount + " 条未读"}
                         data-muted={isMuted ? "true" : "false"}
-                        className={`px-1.5 min-w-[20px] h-5 rounded-full text-[11px] font-bold flex items-center justify-center text-white shrink-0 ${
-                          conv.mentionCount > 0
-                            ? "bg-rose-500"
-                            : isMuted
-                            ? "bg-slate-400/80 dark:bg-slate-600"
-                            : "bg-[var(--dl-accent)]"
+                        className={`flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11px] font-bold tabular-nums ${
+                          isMuted ? "bg-soft text-muted" : "bg-accent text-on-accent"
                         }`}
                       >
                         {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
@@ -417,19 +393,19 @@ export function ChatsTab() {
                     )}
                   </div>
                 </div>
-              </div>
+              </button>
             );
           })
         )}
       </div>
 
       {/* Quick + Action Sheet */}
-      <BottomSheet open={plusMenuOpen} onClose={() => setPlusMenuOpen(false)} title="快捷操作">
+      <BottomSheet open={chatMenu?.kind === "create"} onClose={() => setChatMenu(null)} title="快捷操作">
         <div className="p-3 space-y-1">
           <button
             type="button"
             onClick={() => {
-              setPlusMenuOpen(false);
+              setChatMenu(null);
               setCreateChatMode("direct");
             }}
             className="w-full px-4 py-3 rounded-2xl flex items-center gap-3 text-[15px] font-medium text-[var(--dl-text)] active:bg-[var(--dl-card)]"
@@ -440,7 +416,7 @@ export function ChatsTab() {
           <button
             type="button"
             onClick={() => {
-              setPlusMenuOpen(false);
+              setChatMenu(null);
               setCreateChatMode("group");
             }}
             className="w-full px-4 py-3 rounded-2xl flex items-center gap-3 text-[15px] font-medium text-[var(--dl-text)] active:bg-[var(--dl-card)]"
@@ -452,7 +428,7 @@ export function ChatsTab() {
             <button
               type="button"
               onClick={() => {
-                setPlusMenuOpen(false);
+                setChatMenu(null);
                 openChat(savedConv.id);
               }}
               className="w-full px-4 py-3 rounded-2xl flex items-center gap-3 text-[15px] font-medium text-[var(--dl-text)] active:bg-[var(--dl-card)]"
@@ -464,7 +440,7 @@ export function ChatsTab() {
           <button
             type="button"
             onClick={() => {
-              setPlusMenuOpen(false);
+              setChatMenu(null);
               useNavStore.getState().setDirectOverlayOpen(true);
             }}
             className="w-full px-4 py-3 rounded-2xl flex items-center gap-3 text-[15px] font-medium text-[var(--dl-text)] active:bg-[var(--dl-card)]"
@@ -475,7 +451,7 @@ export function ChatsTab() {
           <button
             type="button"
             onClick={() => {
-              setPlusMenuOpen(false);
+              setChatMenu(null);
               setBotManageOpen(true);
             }}
             className="w-full px-4 py-3 rounded-2xl flex items-center gap-3 text-[15px] font-medium text-[var(--dl-text)] active:bg-[var(--dl-card)]"
@@ -489,7 +465,7 @@ export function ChatsTab() {
       {/* Long-Press Conversation Context Sheet */}
       <BottomSheet
         open={Boolean(contextConv)}
-        onClose={() => setContextConvId(null)}
+        onClose={() => setChatMenu(null)}
         title={contextConv?.title}
       >
         {contextConv && (
@@ -516,7 +492,7 @@ export function ChatsTab() {
                         type="button"
                         onClick={() => {
                           void handleSelectMuteLevel(contextConv.id, opt.id);
-                          setContextConvId(null);
+                          setChatMenu(null);
                         }}
                         className={`py-2 px-2 rounded-xl text-[12px] font-medium flex items-center justify-center gap-1 border transition ${
                           active
@@ -534,11 +510,11 @@ export function ChatsTab() {
             )}
 
             <div className="space-y-1">
-              <button
+              {contextConv.kind !== "saved" && <button
                 type="button"
                 onClick={() => {
                   void togglePinConversation(contextConv.id);
-                  setContextConvId(null);
+                  setChatMenu(null);
                 }}
                 className="w-full px-4 py-3 rounded-2xl flex items-center gap-3 text-[15px] font-medium text-[var(--dl-text)] active:bg-[var(--dl-card)]"
               >
@@ -546,13 +522,13 @@ export function ChatsTab() {
                 <span>
                   {pinnedConversationIds.includes(contextConv.id) ? "取消置顶会话" : "置顶该会话"}
                 </span>
-              </button>
+              </button>}
               {contextConv.unreadCount > 0 && (
                 <button
                   type="button"
                   onClick={() => {
                     markRead(contextConv.id, { explicit: true });
-                    setContextConvId(null);
+                    setChatMenu(null);
                   }}
                   className="w-full px-4 py-3 rounded-2xl flex items-center gap-3 text-[15px] font-medium text-[var(--dl-text)] active:bg-[var(--dl-card)]"
                 >
@@ -561,16 +537,7 @@ export function ChatsTab() {
                 </button>
               )}
               {contextConv.kind === "group" && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void leaveGroup(contextConv.id);
-                    setContextConvId(null);
-                  }}
-                  className="w-full px-4 py-3 rounded-2xl flex items-center gap-3 text-[15px] font-medium text-rose-500 active:bg-rose-500/10"
-                >
-                  <span>退出群聊</span>
-                </button>
+                <LeaveGroupAction key={contextConv.id} conversation={contextConv} />
               )}
             </div>
           </div>

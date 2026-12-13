@@ -141,7 +141,7 @@ export function CardKitView({ card, onAction, locked = false }: {
                   const isBusy = busyActionId === el.actionId;
                   const btnStyle =
                     el.style === "primary"
-                      ? "bg-[var(--dl-accent)] text-white"
+                      ? "bg-[var(--dl-accent)] text-on-accent"
                       : el.style === "danger"
                       ? "bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30"
                       : "bg-[var(--dl-card)] text-[var(--dl-text)] border border-[var(--dl-border)]";

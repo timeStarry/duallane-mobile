@@ -1,28 +1,30 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { LeaveGroupAction } from "@/components/LeaveGroupAction";
+import { useEffect, useMemo, useState } from "react";
 import {
   AtSign,
   Bell,
   BellOff,
   Check,
   Edit3,
+  Download,
+  LocateFixed,
   FileText,
   Image as ImageIcon,
-  LogOut,
   MessageSquare,
   Pin,
-  Send,
   UserMinus,
   UserPlus,
 } from "lucide-react";
 import { Avatar } from "@/components/Avatar";
 import { BottomSheet } from "@/components/BottomSheet";
 import { BotGroupRequests } from "@/components/BotGroupRequests";
-import { CardKitView } from "@/components/CardKitView";
-import { nativeBridge } from "@/native/bridge";
-import { mobileApi, type SearchFileHit } from "@/shared/api";
+import { ThreadDiscussion } from "./ThreadDiscussion";
+import { locateWorkspaceSource, saveWorkspaceFile } from "@/store/workspace-source";
+import { useConversationMedia } from "@/shared/use-conversation-media";
 import { resolveAssetUrl } from "@/shared/emotes";
-import { formatBytes, formatConversationTime, formatMessageClock } from "@/shared/format";
-import { ChatMarkdown } from "@/shared/markdown";
+import { canPreviewWorkspaceImage, isPendingMediaMessage, isPreviewableImageMimeType, isStickerImageMimeType } from "@/shared/workspace-image";
+import { formatBytes, formatConversationTime } from "@/shared/format";
+import { useThreadDiscussion } from "@/store/use-thread-discussion";
 import { useNavStore } from "@/store/nav-store";
 import {
   useWorkspaceStore,
@@ -38,12 +40,14 @@ interface ConversationMediaItem {
   previewUrl: string;
   downloadUrl: string;
   sourceMessageId?: string;
+  threadRootId?: string;
   createdAt: string;
 }
 
 export function ThreadAndDetailSheets() {
   const activeChatId = useNavStore((s) => s.activeChatId);
   const threadRootId = useNavStore((s) => s.threadRootId);
+  const replyId = useNavStore((s) => s.threadReplyId);
   const setThreadRootId = useNavStore((s) => s.setThreadRootId);
   const chatDetailOpen = useNavStore((s) => s.chatDetailOpen);
   const setChatDetailOpen = useNavStore((s) => s.setChatDetailOpen);
@@ -53,11 +57,10 @@ export function ThreadAndDetailSheets() {
   const conversations = useWorkspaceStore((s) => s.conversations);
   const pinnedConversationIds = useWorkspaceStore((s) => s.pinnedConversationIds);
   const messagesByConv = useWorkspaceStore((s) => s.messagesByConv);
+  const recalledMessageIds = useWorkspaceStore((s) => s.recalledMessageIds);
   const members = useWorkspaceStore((s) => s.members);
   const currentUser = useWorkspaceStore((s) => s.currentUser);
-  const threadsByRootId = useWorkspaceStore((s) => s.threadsByRootId);
-  const loadThread = useWorkspaceStore((s) => s.loadThread);
-  const sendThreadReply = useWorkspaceStore((s) => s.sendThreadReply);
+  const discussion = useThreadDiscussion(threadRootId, replyId, activeChatId);
   const togglePinConversation = useWorkspaceStore((s) => s.togglePinConversation);
   const setConversationNotificationLevel = useWorkspaceStore(
     (s) => s.setConversationNotificationLevel
@@ -67,29 +70,21 @@ export function ThreadAndDetailSheets() {
   const updateGroupProfile = useWorkspaceStore((s) => s.updateGroupProfile);
   const inviteGroupMembers = useWorkspaceStore((s) => s.inviteGroupMembers);
   const removeGroupMember = useWorkspaceStore((s) => s.removeGroupMember);
-  const leaveGroup = useWorkspaceStore((s) => s.leaveGroup);
 
-  const [replyText, setReplyText] = useState("");
-  const [alsoToChannel, setAlsoToChannel] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [addingMemberOpen, setAddingMemberOpen] = useState(false);
   const [detailSegment, setDetailSegment] = useState<"info" | "media">("info");
-  const [remoteFiles, setRemoteFiles] = useState<SearchFileHit[]>([]);
-  const [hasMoreMedia, setHasMoreMedia] = useState(false);
-  const [loadingMedia, setLoadingMedia] = useState(false);
+  const media = useConversationMedia(chatDetailOpen && detailSegment === "media" ? activeChatId : null);
   const [confirmRemoveUid, setConfirmRemoveUid] = useState<string | null>(null);
-  const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
 
   const [remarkTargetId, setRemarkTargetId] = useState<string | null>(null);
   const [remarkDraft, setRemarkDraft] = useState("");
   const [savingRemark, setSavingRemark] = useState(false);
-  const threadInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeConv = activeChatId ? conversations[activeChatId] : undefined;
-  const threadView = threadRootId ? threadsByRootId[threadRootId] : undefined;
   const rootMsg =
     activeChatId && threadRootId
-      ? (messagesByConv[activeChatId] || []).find((m) => m.id === threadRootId)
+      ? (messagesByConv[activeChatId] || []).find((m) => m.id === threadRootId && !m.hiddenByCurrentUser && !m.recalledAt)
       : undefined;
 
   const directPeerId =
@@ -100,74 +95,30 @@ export function ThreadAndDetailSheets() {
   const remarkTarget: V1User | undefined = remarkTargetId ? members[remarkTargetId] : undefined;
 
   useEffect(() => {
-    if (threadRootId) {
-      void loadThread(threadRootId).catch(() => {});
-    }
-  }, [threadRootId, loadThread]);
-
-  useEffect(() => {
-    if (activeConv) {
+    if (activeConv?.title) {
       setTitleDraft(activeConv.title);
     }
-  }, [activeConv]);
+  }, [activeConv?.id, activeConv?.title]);
 
   useEffect(() => {
     if (!chatDetailOpen) {
       setDetailSegment("info");
       setAddingMemberOpen(false);
       setConfirmRemoveUid(null);
-      setConfirmLeaveOpen(false);
       return;
     }
-    if (detailSegment === "media" && activeConv?.id) {
-      let cancelled = false;
-      setLoadingMedia(true);
-      void mobileApi
-        .listConversationMedia(activeConv.id, "all", 40, 0)
-        .then((res) => {
-          if (!cancelled) {
-            setRemoteFiles(res.items || []);
-            setHasMoreMedia(Boolean(res.hasMore));
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setRemoteFiles([]);
-            setHasMoreMedia(false);
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setLoadingMedia(false);
-        });
-      return () => {
-        cancelled = true;
-      };
-    }
-  }, [chatDetailOpen, detailSegment, activeConv?.id]);
-
-  const handleLoadMoreMedia = async () => {
-    if (!activeConv?.id || loadingMedia || !hasMoreMedia) return;
-    setLoadingMedia(true);
-    try {
-      const res = await mobileApi.listConversationMedia(activeConv.id, "all", 40, remoteFiles.length);
-      setRemoteFiles((prev) => {
-        const seen = new Set(prev.map((f) => f.id));
-        return [...prev, ...(res.items || []).filter((f) => !seen.has(f.id))];
-      });
-      setHasMoreMedia(Boolean(res.hasMore));
-    } finally {
-      setLoadingMedia(false);
-    }
-  };
+  }, [chatDetailOpen]);
 
   const { mediaImages, mediaFiles } = useMemo(() => {
-    if (!activeConv) return { mediaImages: [], mediaFiles: [] };
+    if (!activeConv || !chatDetailOpen || detailSegment !== "media") return { mediaImages: [], mediaFiles: [] };
     const byId = new Map<string, ConversationMediaItem>();
     const localMsgs = messagesByConv[activeConv.id] || [];
+    const removed = new Set(localMsgs.filter((m) => m.recalledAt || m.hiddenByCurrentUser || isPendingMediaMessage(m)).map((m) => m.id));
+    const unavailable = (id?: string) => !!id && (removed.has(id) || recalledMessageIds.has(id));
     for (const m of localMsgs) {
-      if (m.recalledAt || !m.attachments) continue;
+      if (!m.attachments || unavailable(m.id) || unavailable(m.threadRootId)) continue;
       for (const a of m.attachments) {
-        if (!a.id) continue;
+        if (!a.id || unavailable(a.sourceMessageId)) continue;
         byId.set(a.id, {
           id: a.id,
           fileName: a.fileName,
@@ -176,14 +127,15 @@ export function ThreadAndDetailSheets() {
           previewUrl: a.url,
           downloadUrl: a.downloadUrl || a.url,
           sourceMessageId: a.sourceMessageId || m.id,
+          threadRootId: m.threadRootId,
           createdAt: m.createdAt,
         });
       }
     }
-    for (const rf of remoteFiles) {
-      if (!rf.id || byId.has(rf.id)) continue;
+    for (const rf of media.items) {
+      if (!rf.id || byId.has(rf.id) || unavailable(rf.sourceMessageId) || unavailable(rf.threadRootId)) continue;
       const dl = `/api/workspace/files/${encodeURIComponent(rf.id)}/download`;
-      const prev = rf.mimeType.startsWith("image/")
+      const prev = isPreviewableImageMimeType(rf.mimeType)
         ? `/api/workspace/files/${encodeURIComponent(rf.id)}/preview`
         : dl;
       byId.set(rf.id, {
@@ -194,6 +146,7 @@ export function ThreadAndDetailSheets() {
         previewUrl: prev,
         downloadUrl: dl,
         sourceMessageId: rf.sourceMessageId,
+        threadRootId: rf.threadRootId,
         createdAt: rf.createdAt,
       });
     }
@@ -201,10 +154,10 @@ export function ThreadAndDetailSheets() {
       (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
     );
     return {
-      mediaImages: sorted.filter((x) => x.mimeType.startsWith("image/")),
-      mediaFiles: sorted.filter((x) => !x.mimeType.startsWith("image/")),
+      mediaImages: sorted.filter((x) => canPreviewWorkspaceImage(x.mimeType, x.previewUrl)),
+      mediaFiles: sorted.filter((x) => !canPreviewWorkspaceImage(x.mimeType, x.previewUrl)),
     };
-  }, [activeConv, messagesByConv, remoteFiles]);
+  }, [activeConv, messagesByConv, media.items, recalledMessageIds, chatDetailOpen, detailSegment]);
 
   const openRemarkEditor = (user: V1User) => {
     setRemarkTargetId(user.id);
@@ -229,25 +182,12 @@ export function ThreadAndDetailSheets() {
   const handleChangeMute = async (level: ConversationNotificationLevel) => {
     if (!activeConv) return;
     try {
-      await setConversationNotificationLevel(activeConv.id, level);
+      if (!await setConversationNotificationLevel(activeConv.id, level)) return;
       const label =
         level === "muted" ? "免打扰" : level === "mentions" ? "仅 @我" : "全部提醒";
-      showToast(`已切换为「${label}」`, "success");
+      showToast(`已设为「${label}」`, "success");
     } catch {
-      showToast("更新消息提醒失败", "danger");
-    }
-  };
-
-  const handleSendThread = async () => {
-    if (!threadRootId || !replyText.trim()) return;
-    threadInputRef.current?.focus({ preventScroll: true });
-    const body = replyText.trim();
-    setReplyText("");
-    threadInputRef.current?.focus({ preventScroll: true });
-    try {
-      await sendThreadReply(threadRootId, body, alsoToChannel);
-    } catch {
-      showToast("发送话题回复失败", "danger");
+      showToast("提醒设置保存失败，请重试", "danger");
     }
   };
 
@@ -263,93 +203,10 @@ export function ThreadAndDetailSheets() {
         open={Boolean(threadRootId)}
         onClose={() => setThreadRootId(null)}
         title="话题讨论"
-        subtitle={rootMsg ? `源消息：${rootMsg.senderName}` : undefined}
         maxHeight="88dvh"
+        fixedContent
       >
-        <div className="flex flex-col h-[72dvh]">
-          <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-3 min-w-0">
-            {rootMsg && (
-              <div className="p-3.5 rounded-2xl bg-[var(--dl-card)] border border-[var(--dl-border)] min-w-0 overflow-hidden">
-                <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--dl-text-muted)] mb-1">
-                  <span className="font-semibold text-[var(--dl-text)] truncate">
-                    {members[rootMsg.senderId]?.displayName || rootMsg.senderName}
-                  </span>
-                  <span className="shrink-0">{formatMessageClock(rootMsg.createdAt)}</span>
-                </div>
-                <div className="text-[14px] text-[var(--dl-text)]">
-                  <ChatMarkdown text={rootMsg.plainText} tone="peer" lane="workspace" />
-                </div>
-              </div>
-            )}
-
-            <div className="text-[12px] font-semibold text-[var(--dl-text-muted)] pt-1">
-              全部回复 ({threadView?.replies?.length || 0})
-            </div>
-
-            {(threadView?.replies || []).map((rep) => (
-              <div
-                key={rep.id}
-                className="p-3 rounded-2xl bg-[var(--dl-surface)] border border-[var(--dl-border)] min-w-0 overflow-hidden"
-              >
-                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--dl-text-muted)]">
-                  <span className="font-semibold text-[var(--dl-text)] truncate">
-                    {members[rep.authorId]?.displayName || rep.authorName}
-                  </span>
-                  <span className="shrink-0">{formatMessageClock(rep.createdAt)}</span>
-                </div>
-                <div className="mt-1 text-[14px] text-[var(--dl-text)]">
-                  <ChatMarkdown text={rep.plainText} tone="peer" lane="workspace" />
-                </div>
-                {rep.card && <CardKitView card={rep.card} />}
-              </div>
-            ))}
-          </div>
-
-          <div className="p-3 border-t border-[var(--dl-border)] bg-[var(--dl-surface)] space-y-2 shrink-0">
-            <label className="flex items-center gap-2 text-[12px] text-[var(--dl-text-muted)]">
-              <input
-                type="checkbox"
-                checked={alsoToChannel}
-                onChange={(e) => setAlsoToChannel(e.target.checked)}
-              />
-              <span>同时发送到主会话流</span>
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                ref={threadInputRef}
-                type="text"
-                enterKeyHint="send"
-                value={replyText}
-                onChange={(e) => setReplyText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.nativeEvent.isComposing &&
-                    e.keyCode !== 229
-                  ) {
-                    e.preventDefault();
-                    void handleSendThread();
-                  }
-                }}
-                placeholder="回复该话题…"
-                className="flex-1 px-3.5 py-2 rounded-xl bg-[var(--dl-card)] text-[14px] text-[var(--dl-text)] outline-none"
-              />
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-disabled={!replyText.trim()}
-                onPointerDown={(e) => e.preventDefault()}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void handleSendThread()}
-                className={`w-9 h-9 rounded-full bg-[var(--dl-accent)] text-white flex items-center justify-center transition-transform duration-150 ${
-                  !replyText.trim() ? "opacity-40 pointer-events-none" : "active:scale-95"
-                }`}
-              >
-                <Send size={15} />
-              </button>
-            </div>
-          </div>
-        </div>
+        <ThreadDiscussion key={threadRootId} root={rootMsg} replyId={replyId} discussion={discussion} />
       </BottomSheet>
 
       {/* Conversation / Group Detail Sheet */}
@@ -428,7 +285,7 @@ export function ThreadAndDetailSheets() {
                     onClick={() => void togglePinConversation(activeConv.id)}
                     className={`px-3 py-1.5 rounded-xl text-[12px] font-semibold flex items-center gap-1 ${
                       pinnedConversationIds.includes(activeConv.id)
-                        ? "bg-[var(--dl-accent)] text-white"
+                        ? "bg-[var(--dl-accent)] text-on-accent"
                         : "bg-[var(--dl-card)] text-[var(--dl-text)]"
                     }`}
                   >
@@ -509,13 +366,13 @@ export function ThreadAndDetailSheets() {
                           await updateGroupProfile(activeConv.id, { title: titleDraft.trim() });
                           showToast("群名称已更新", "success");
                         }}
-                        className="px-3 py-2 rounded-xl bg-[var(--dl-accent)] text-white text-[12px] font-semibold flex items-center gap-1"
+                        className="px-3 py-2 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[12px] font-semibold flex items-center gap-1"
                       >
                         <Check size={14} /> 保存
                       </button>
                     </div>
 
-                    <BotGroupRequests key={activeConv.id} conversationId={activeConv.id} />
+                    <BotGroupRequests key={`requests:${activeConv.id}`} conversationId={activeConv.id} />
 
                     {/* Group Members */}
                     <div>
@@ -652,53 +509,24 @@ export function ThreadAndDetailSheets() {
                       </div>
                     </div>
 
-                    {confirmLeaveOpen ? (
-                      <div className="rounded-2xl border border-rose-500/35 bg-rose-500/10 p-3 space-y-2.5">
-                        <div className="text-[12px] text-rose-500 font-medium">
-                          确定要退出群聊「{activeConv.title}」吗？若你是群主，群主将自动移交给其他成员。
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setConfirmLeaveOpen(false)}
-                            className="flex-1 py-2 rounded-xl bg-[var(--dl-card)] text-[var(--dl-text)] text-[13px] font-medium"
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setConfirmLeaveOpen(false);
-                              setChatDetailOpen(false);
-                              void leaveGroup(activeConv.id);
-                            }}
-                            className="flex-1 py-2 rounded-xl bg-rose-500 text-white text-[13px] font-semibold"
-                          >
-                            确认退出
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmLeaveOpen(true)}
-                        className="w-full py-3 rounded-2xl bg-rose-500/12 text-rose-500 font-semibold text-[14px] flex items-center justify-center gap-2"
-                      >
-                        <LogOut size={16} />
-                        <span>退出群聊</span>
-                      </button>
-                    )}
+                    <LeaveGroupAction key={`leave:${activeConv.id}`} conversation={activeConv} />
                   </>
                 )}
               </>
             ) : (
               /* Media & Files Tab (B1) */
               <div className="space-y-4 max-h-[60dvh] overflow-y-auto pr-0.5">
-                {loadingMedia && mediaImages.length === 0 && mediaFiles.length === 0 ? (
+                {media.failed && (
+                  <p role="status" className="flex flex-wrap items-center justify-center gap-2 text-sm text-[var(--dl-text-muted)]">
+                    文件列表加载失败
+                    <button type="button" onClick={media.more} className="min-h-11 min-w-11 font-medium text-[var(--dl-accent)]">重试</button>
+                  </p>
+                )}
+                {media.loading && mediaImages.length === 0 && mediaFiles.length === 0 ? (
                   <div className="py-10 text-center text-[13px] text-[var(--dl-text-muted)]">
                     正在加载会话媒体与文件…
                   </div>
-                ) : mediaImages.length === 0 && mediaFiles.length === 0 ? (
+                ) : mediaImages.length === 0 && mediaFiles.length === 0 ? media.failed ? null : (
                   <div className="py-10 text-center text-[13px] text-[var(--dl-text-muted)]">
                     当前会话暂无图片或文件
                   </div>
@@ -720,7 +548,11 @@ export function ThreadAndDetailSheets() {
                                   src: resolveAssetUrl(img.previewUrl),
                                   title: img.fileName,
                                   downloadUrl: resolveAssetUrl(img.downloadUrl),
-                                  ...(img.sourceMessageId
+                                  attachmentId: img.id,
+                                  source: img.sourceMessageId ? {
+                                    conversationId: activeConv.id, messageId: img.sourceMessageId, threadRootId: img.threadRootId,
+                                  } : undefined,
+                                  ...(img.sourceMessageId && isStickerImageMimeType(img.mimeType)
                                     ? {
                                         favoriteInput: {
                                           messageId: img.sourceMessageId,
@@ -751,39 +583,40 @@ export function ThreadAndDetailSheets() {
                         </div>
                         <div className="space-y-2">
                           {mediaFiles.map((f) => (
-                            <button
-                              key={f.id}
-                              type="button"
-                              onClick={() =>
-                                nativeBridge.openExternalUrl(resolveAssetUrl(f.downloadUrl))
-                              }
-                              className="w-full p-3 rounded-2xl bg-[var(--dl-card)] flex items-center gap-3 text-left active:opacity-85"
-                            >
-                              <div className="w-9 h-9 rounded-xl bg-[var(--dl-accent-soft)] text-[var(--dl-accent)] flex items-center justify-center shrink-0">
-                                <FileText size={18} />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <div className="text-[13.5px] font-medium text-[var(--dl-text)] truncate">
-                                  {f.fileName}
-                                </div>
-                                <div className="text-[11px] text-[var(--dl-text-muted)]">
-                                  {formatBytes(f.byteSize)} · {formatConversationTime(f.createdAt)}
-                                </div>
-                              </div>
-                            </button>
+                            <div key={f.id} className="flex min-w-0 items-center gap-1 rounded-xl bg-[var(--dl-card)] p-1">
+                              <button type="button" aria-label={"保存文件 " + f.fileName}
+                                onClick={() => void saveWorkspaceFile(f.id, f.fileName)}
+                                className="flex min-h-11 min-w-0 flex-1 items-center gap-2 p-2 text-left active:opacity-80">
+                                <FileText size={18} className="shrink-0 text-[var(--dl-accent)]" />
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate text-sm font-medium">{f.fileName}</span>
+                                  <span className="block text-xs text-[var(--dl-text-muted)]">
+                                    {formatBytes(f.byteSize)} · {formatConversationTime(f.createdAt)}
+                                  </span>
+                                </span>
+                                <Download size={16} className="shrink-0 text-[var(--dl-text-muted)]" />
+                              </button>
+                              {f.sourceMessageId && (
+                                <button type="button" className="grid size-11 shrink-0 place-items-center rounded-lg text-[var(--dl-accent)]"
+                                  aria-label={"定位 " + f.fileName + " 所在消息"}
+                                  onClick={() => locateWorkspaceSource(activeConv.id, f.sourceMessageId!, f.threadRootId)}>
+                                  <LocateFixed size={18} />
+                                </button>
+                              )}
+                            </div>
                           ))}
                         </div>
                       </div>
                     )}
 
-                    {hasMoreMedia && (
+                    {media.hasMore && !media.failed && (
                       <button
                         type="button"
-                        disabled={loadingMedia}
-                        onClick={() => void handleLoadMoreMedia()}
+                        disabled={media.loading}
+                        onClick={media.more}
                         className="w-full py-2.5 rounded-2xl bg-[var(--dl-card)] text-[var(--dl-accent)] text-[13px] font-medium active:opacity-75 disabled:opacity-50"
                       >
-                        {loadingMedia ? "正在加载更多…" : "加载更多历史图片与文件"}
+                        {media.loading ? "正在加载更多…" : "加载更多历史图片与文件"}
                       </button>
                     )}
                   </>
@@ -868,7 +701,7 @@ export function ThreadAndDetailSheets() {
                 type="button"
                 disabled={savingRemark}
                 onClick={() => void handleSaveRemark()}
-                className="px-4 py-2 rounded-xl bg-[var(--dl-accent)] text-white text-[13px] font-semibold disabled:opacity-50"
+                className="px-4 py-2 rounded-xl bg-[var(--dl-accent)] text-on-accent text-[13px] font-semibold disabled:opacity-50"
               >
                 {savingRemark ? "保存中…" : "保存备注"}
               </button>

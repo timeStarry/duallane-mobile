@@ -37,7 +37,7 @@ export function RequiredNativeUpdate() {
         {error && <p role="alert" className="rounded-xl bg-[var(--dl-surface)] p-3 text-[13px] text-[var(--dl-text)]">{error}</p>}
         <button type="button" disabled={installing || checking || !release || release.apkSizeBytes <= 0 || staleAPK} onClick={() => {
           void (permissionPending ? useUpdateStore.getState().resumePendingApkInstall() : useUpdateStore.getState().performApkUpdate());
-        }} className="w-full flex items-center justify-center gap-2 rounded-2xl bg-[var(--dl-accent)] px-4 py-3.5 text-[14px] font-semibold text-white disabled:opacity-50">
+        }} className="w-full flex items-center justify-center gap-2 rounded-2xl bg-[var(--dl-accent)] px-4 py-3.5 text-[14px] font-semibold text-on-accent disabled:opacity-50">
           <Download size={18} />{permissionPending ? "继续安装更新" : "下载并安装更新"}
         </button>
         <button type="button" disabled={checking || installing} onClick={() => void useUpdateStore.getState().checkForUpdates(false)} className="w-full flex items-center justify-center gap-2 rounded-2xl px-4 py-3 text-[13px] font-medium text-[var(--dl-accent)] disabled:opacity-50"><RefreshCw size={16} className={checking ? "animate-spin" : undefined} />{checking ? "正在检查…" : "重新检查更新"}</button>

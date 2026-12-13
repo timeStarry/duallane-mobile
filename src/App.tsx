@@ -1,28 +1,56 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MessageCircle, User, Users } from "lucide-react";
 import { AnnouncementModal } from "./components/AnnouncementModal";
+import { PrivateRoomExitActions } from "./components/PrivateRoomExitActions";
+import { BottomSheet } from "./components/BottomSheet";
 import { BrandLogo } from "./components/BrandLogo";
 import { RequiredNativeUpdate } from "./components/RequiredNativeUpdate";
-import { MediaLightbox } from "./components/MediaLightbox";
-import { MemberProfileSheet } from "./components/MemberProfileSheet";
 import { nativeBridge } from "./native/bridge";
-import { ChatRoomScreen } from "./screens/ChatRoomScreen";
 import { ChatsTab } from "./screens/ChatsTab";
-import { ContactsTab } from "./screens/ContactsTab";
-import { CreateAndForwardSheets } from "./screens/CreateAndForwardSheets";
-import { DirectTab } from "./screens/DirectTab";
 import { EntryScreen } from "./screens/EntryScreen";
-import { MeTab } from "./screens/MeTab";
-import { SearchScreen } from "./screens/SearchScreen";
-import { StickerAndBotSheets } from "./screens/StickerAndBotSheets";
-import { ThreadAndDetailSheets } from "./screens/ThreadAndDetailSheets";
-import { ExternalLinkGuardSheet } from "./shared/markdown";
 import { useUpdateStore } from "./shared/updater";
 import { useNavStore, type MobileTabId } from "./store/nav-store";
 import { computeTotalBadgeUnread, useWorkspaceStore } from "./store/workspace-store";
 
+import { ScreenBoundary } from "./components/ScreenBoundary";
+import {
+  ChatRoomScreen, ContactsTab, CreateAndForwardSheets, DirectTab, ExternalLinkGuardSheet, MeTab,
+  MediaLightbox, MemberProfileSheet, SearchScreen, StickerAndBotSheets, ThreadAndDetailSheets,
+} from "./screens/deferred";
+
+function ConversationPanels() {
+  const open = useNavStore((s) => Boolean(s.threadRootId || s.chatDetailOpen));
+  // Once opened, the session owns the thread drafts until sign-out.
+  const [visited, setVisited] = useState(open);
+  if (open && !visited) setVisited(true);
+  if (!open && !visited) return null;
+  return <ScreenBoundary visible={open}><ThreadAndDetailSheets /></ScreenBoundary>;
+}
+
+function SharedOverlays() {
+  const accept = useNavStore((s) => s.pendingDirectInvite);
+  const decline = () => useNavStore.getState().setPendingDirectInvite(null);
+  const preview = useNavStore((s) => Boolean(s.lightboxMedia));
+  const profile = useNavStore((s) => Boolean(s.profileSheetUserId));
+  const externalLink = useNavStore((s) => Boolean(s.pendingExternalUrl));
+  return (
+    <>
+      {profile && <ScreenBoundary><MemberProfileSheet /></ScreenBoundary>}
+      {preview && <ScreenBoundary><MediaLightbox /></ScreenBoundary>}
+      {externalLink && <ScreenBoundary><ExternalLinkGuardSheet /></ScreenBoundary>}
+      {accept && (
+        <BottomSheet open title="离开当前直连，加入新房间？" onClose={decline}>
+          <PrivateRoomExitActions confirmLabel="离开并加入" cancelLabel="留在当前房间"
+            onCancel={decline} onConfirm={() => void accept()} />
+        </BottomSheet>
+      )}
+    </>
+  );
+}
+
 export function App() {
   const authStatus = useWorkspaceStore((s) => s.authStatus);
+  const sessionEpoch = useWorkspaceStore((s) => s.sessionEpoch);
   const conversations = useWorkspaceStore((s) => s.conversations);
   const p2pRoom = useWorkspaceStore((s) => s.p2pRoom);
   const bootstrapWorkspace = useWorkspaceStore((s) => s.bootstrapWorkspace);
@@ -31,6 +59,9 @@ export function App() {
   const activeTab = useNavStore((s) => s.activeTab);
   const setActiveTab = useNavStore((s) => s.setActiveTab);
   const activeChatId = useNavStore((s) => s.activeChatId);
+  const showSearch = useNavStore((s) => s.searchOpen);
+  const showComposer = useNavStore((s) => Boolean(s.createChatMode || s.forwardingMessageIds?.length));
+  const showTools = useNavStore((s) => Boolean(s.stickerStudioOpen || s.sharedPackId || s.botManageOpen || s.botSetupSessionId));
   const directOverlayOpen = useNavStore((s) => s.directOverlayOpen);
   const setDirectOverlayOpen = useNavStore((s) => s.setDirectOverlayOpen);
   const toast = useNavStore((s) => s.toast);
@@ -105,8 +136,8 @@ export function App() {
         ? "bg-amber-600 text-white"
         : "bg-slate-900/90 dark:bg-slate-100/95 text-white dark:text-slate-900";
     return (
-      <div className="fixed top-[calc(var(--safe-top)+12px)] left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full text-[13px] font-medium shadow-lg pointer-events-none max-w-[88vw] truncate">
-        <span className={`px-3.5 py-1.5 rounded-full inline-block ${toneCls}`}>
+      <div role={toast.tone === "danger" ? "alert" : "status"} className="fixed top-[calc(var(--safe-top)+12px)] left-1/2 -translate-x-1/2 z-[70] w-max max-w-[90vw] text-[13px] font-medium pointer-events-none">
+        <span className={`px-3.5 py-2 rounded-xl inline-block break-words shadow-md ${toneCls}`}>
           {toast.message}
         </span>
       </div>
@@ -124,13 +155,11 @@ export function App() {
     );
   }
 
-      if (authStatus === "unauthenticated") {
+  if (authStatus === "unauthenticated") {
     return (
       <>
         <EntryScreen />
-        <MediaLightbox />
-      <MemberProfileSheet />
-        <ExternalLinkGuardSheet />
+        <SharedOverlays />
         {renderToast()}
       </>
     );
@@ -162,13 +191,13 @@ export function App() {
   ];
 
   return (
-    <div className="h-full w-full flex flex-col bg-[var(--dl-bg)] overflow-hidden">
+    <div key={sessionEpoch} className="h-full w-full flex flex-col bg-[var(--dl-bg)] overflow-hidden">
       {/* Main Tab Viewport */}
       {!activeChatId && (
-        <main className="flex-1 min-h-0 overflow-hidden">
+        <main className="relative flex-1 min-h-0 overflow-hidden">
           {activeTab === "chats" && <ChatsTab />}
-          {activeTab === "contacts" && <ContactsTab />}
-          {activeTab === "me" && <MeTab />}
+          {activeTab === "contacts" && <ScreenBoundary><ContactsTab /></ScreenBoundary>}
+          {activeTab === "me" && <ScreenBoundary><MeTab /></ScreenBoundary>}
         </main>
       )}
 
@@ -194,7 +223,7 @@ export function App() {
                   <div className="relative">
                     <Icon size={21} />
                     {typeof tab.badge === "number" && (
-                      <span className="absolute -top-1.5 -right-2.5 px-1 min-w-[16px] h-4 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                      <span className="absolute -top-1.5 -right-2.5 px-1 min-w-[16px] h-4 rounded-full bg-accent text-on-accent text-[10px] font-bold flex items-center justify-center">
                         {tab.badge > 99 ? "99+" : tab.badge}
                       </span>
                     )}
@@ -213,24 +242,26 @@ export function App() {
       {/* Full-Screen 1-on-1 Encrypted Direct Overlay */}
       {directOverlayOpen && (
         <div className="fixed inset-0 z-30 bg-[var(--dl-bg)]">
-          <DirectTab onClose={() => setDirectOverlayOpen(false)} />
+          <ScreenBoundary><DirectTab onClose={() => setDirectOverlayOpen(false)} /></ScreenBoundary>
         </div>
       )}
 
       {/* Full-Screen Chat Room Stack */}
-      {activeChatId && <ChatRoomScreen conversationId={activeChatId} />}
+      {activeChatId && (
+        <ScreenBoundary key={activeChatId}>
+          <ChatRoomScreen conversationId={activeChatId} />
+        </ScreenBoundary>
+      )}
 
       {/* Global Search Screen */}
-      <SearchScreen />
+      {showSearch && <ScreenBoundary><SearchScreen /></ScreenBoundary>}
 
       {/* Sheets & Modals */}
-      <CreateAndForwardSheets />
-      <ThreadAndDetailSheets />
-      <StickerAndBotSheets />
+      {showComposer && <ScreenBoundary><CreateAndForwardSheets /></ScreenBoundary>}
+      <ConversationPanels />
+      {showTools && <ScreenBoundary><StickerAndBotSheets /></ScreenBoundary>}
       <AnnouncementModal />
-      <MediaLightbox />
-      <MemberProfileSheet />
-      <ExternalLinkGuardSheet />
+      <SharedOverlays />
       {renderToast()}
     </div>
   );

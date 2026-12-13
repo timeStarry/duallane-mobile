@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { nativeBridge, type NativeUpdateProgressEvent } from "@/native/bridge";
-import { hasMobileDrafts, isMobileWritePending, subscribeMobileWriteActivity } from "./activity";
+import { hasUnfinishedMobileActivity, subscribeMobileWriteActivity } from "./activity";
 import { NATIVE_POLICY_CHANGED, NATIVE_POLICY_REFRESH, nativeUpgradeRequired, readNativeUpgradePolicy, saveNativeUpgradePolicy } from "./native-upgrade";
 
 export const SERVER_LATEST_RELEASE_API = "/api/v1/mobile/releases/latest";
@@ -170,8 +170,8 @@ function coalesceUpdateCheck(check: (silent: boolean) => Promise<UpdateCheckResu
   };
 }
 
-function isUserActivelyTypingInComposer(): boolean {
-  if (isMobileWritePending() || hasMobileDrafts()) return true;
+function shouldDeferInterfaceReload(): boolean {
+  if (hasUnfinishedMobileActivity()) return true;
   if (typeof document === "undefined") return false;
   const el = document.activeElement;
   if (!el) return false;
@@ -183,14 +183,14 @@ function isUserActivelyTypingInComposer(): boolean {
 }
 
 function applyStagedOtaImmediatelyOrOnIdle(): void {
-  if (!isUserActivelyTypingInComposer()) {
+  if (!shouldDeferInterfaceReload()) {
     nativeBridge.applyStagedOta();
     return;
   }
   if (deferredOtaReloadRegistered || typeof window === "undefined") return;
   deferredOtaReloadRegistered = true;
   const tryApply = () => {
-    if (!isUserActivelyTypingInComposer()) {
+    if (!shouldDeferInterfaceReload()) {
       window.removeEventListener("focusout", tryApply, true);
       document.removeEventListener("visibilitychange", tryApply);
       window.removeEventListener("input", tryApply, true);

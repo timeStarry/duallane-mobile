@@ -1,470 +1,338 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowLeft,
-  Check,
-  CheckCheck,
-  Copy,
-  FileText,
-  Image as ImageIcon,
-  Link2,
-  Lock,
-  LogOut,
-  Plus,
-  Send,
-  Share2,
-  ShieldAlert,
-  Smile,
+  ArrowDown, ArrowLeft, Copy, Ellipsis, Fingerprint, Image as ImageIcon,
+  Link2, Lock, LogOut, Paperclip, Plus, Search, Send, Share2, ShieldAlert, Smile,
 } from "lucide-react";
+import { PrivateRoomExitActions } from "@/components/PrivateRoomExitActions";
+import { BottomSheet } from "@/components/BottomSheet";
 import { StickerDrawer } from "@/components/StickerDrawer";
 import { nativeBridge } from "@/native/bridge";
-import { isSingleBuiltInSticker, resolveAssetUrl } from "@/shared/emotes";
-import { formatBytes, formatMessageClock } from "@/shared/format";
-import { ChatMarkdown } from "@/shared/markdown";
-import { parseP2PInviteInput, safeInlineImageMime } from "@/shared/p2p-crypto";
+import { parseP2PInviteInput, type P2PRoomSession } from "@/shared/p2p-crypto";
+import { useComposerSelection } from "@/shared/use-composer-selection";
+import { useMessageViewport } from "@/shared/use-message-viewport";
 import { useNavStore } from "@/store/nav-store";
 import { useWorkspaceStore } from "@/store/workspace-store";
+import { DirectMessage } from "./DirectMessage";
+import { DirectSearch } from "./DirectSearch";
 
-export function DirectTab({
-  guestMode = false,
-  onExitGuest,
-  onClose,
-}: {
+const statusText = {
+  idle: "尚未连接",
+  connecting: "正在连接",
+  waiting_peer: "等待对方加入",
+  peer_connected: "对方已连接",
+  room_not_found: "房间已失效",
+  room_full: "房间已满",
+  disconnected: "连接已断开",
+  error: "连接异常",
+};
+
+export function DirectTab({ guestMode = false, onExitGuest, onClose }: {
   guestMode?: boolean;
   onExitGuest?: () => void;
   onClose?: () => void;
 }) {
-  const p2pRoom = useWorkspaceStore((s) => s.p2pRoom);
-  const p2pMessages = useWorkspaceStore((s) => s.p2pMessages);
-  const p2pDraft = useWorkspaceStore((s) => s.p2pDraft);
-  const setP2PDraft = useWorkspaceStore((s) => s.setP2PDraft);
-  const createP2PRoom = useWorkspaceStore((s) => s.createP2PRoom);
-  const joinP2PRoom = useWorkspaceStore((s) => s.joinP2PRoom);
-  const leaveP2PRoom = useWorkspaceStore((s) => s.leaveP2PRoom);
-  const sendP2PMessage = useWorkspaceStore((s) => s.sendP2PMessage);
-  const sendP2PPickedFile = useWorkspaceStore((s) => s.sendP2PPickedFile);
-
-  const showToast = useNavStore((s) => s.showToast);
-  const setLightboxMedia = useNavStore((s) => s.setLightboxMedia);
-
-  const [joinInput, setJoinInput] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [stickerOpen, setStickerOpen] = useState(false);
-  const [isComposingIme, setIsComposingIme] = useState(false);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
-
-  useEffect(() => {
-    if (listRef.current) {
-      listRef.current.scrollTop = listRef.current.scrollHeight;
-    }
-  }, [p2pMessages.length]);
-
-  const handleCreate = async () => {
-    if (creating) return;
-    setCreating(true);
-    try {
-      const shareUrl = await createP2PRoom();
-      nativeBridge.copyText(shareUrl);
-      showToast("加密直连房间已创建，邀请链接已复制", "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "创建直连房间失败", "danger");
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const handleJoin = async () => {
-    const parsed = parseP2PInviteInput(joinInput);
-    if (!parsed) {
-      showToast("请粘贴包含 #k= 密钥的完整直连链接", "warning");
-      return;
-    }
-    try {
-      await joinP2PRoom(parsed.roomId, parsed.keyStr);
-      setJoinInput("");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "加入房间失败", "danger");
-    }
-  };
-
-  const handleAttach = async (mode: "image" | "file") => {
-    const files = await nativeBridge.pickMedia(mode, false);
-    if (files.length === 0) return;
-    const f = files[0];
-    await sendP2PPickedFile(f.id, f.name, f.mimeType);
-  };
-
-  if (!p2pRoom) {
-    return (
-      <div className="h-full flex flex-col bg-[var(--dl-bg)]">
-        <header
-          className={`${
-            guestMode ? "" : "pt-[var(--safe-top)]"
-          } bg-[var(--dl-surface)] border-b border-[var(--dl-border)] shrink-0`}
-        >
-          <div className="h-13 px-4 flex items-center gap-2.5">
-            {(onClose || (guestMode && onExitGuest)) && (
-              <button
-                type="button"
-                onClick={onClose || onExitGuest}
-                aria-label="返回"
-                className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--dl-text)] active:bg-[var(--dl-card)]"
-              >
-                <ArrowLeft size={19} />
-              </button>
-            )}
-            <Lock size={19} className="text-amber-500" />
-            <h1 className="text-[17px] font-bold text-[var(--dl-text)]">一对一端到端直连</h1>
-          </div>
-        </header>
-
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          <div className="rounded-[24px] bg-[var(--dl-surface)] border border-[var(--dl-border)] p-5 shadow-2xs">
-            <div className="w-11 h-11 rounded-2xl bg-amber-500/15 text-amber-600 dark:text-amber-300 flex items-center justify-center mb-3">
-              <Lock size={22} />
-            </div>
-            <h2 className="text-[17px] font-bold text-[var(--dl-text)]">
-              零服务端落盘 · 纯内存加密房间
-            </h2>
-            <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--dl-text-muted)]">
-              密钥仅存在于分享链接的 <code className="text-amber-500">#k=</code>{" "}
-              片段与双方设备内存中，支持文字、内置表情与 8 MB 内加密图片/文件直传，退出房间立即销毁。
-            </p>
-            <button
-              type="button"
-              disabled={creating}
-              onClick={() => void handleCreate()}
-              className="mt-4 w-full py-3 rounded-2xl bg-amber-500 text-white font-semibold text-[15px] flex items-center justify-center gap-2 shadow-xs active:scale-[0.99] disabled:opacity-60"
-            >
-              <Plus size={18} />
-              <span>{creating ? "正在分配加密房间…" : "新建一对一直连房间"}</span>
-            </button>
-          </div>
-
-          <div className="rounded-[24px] bg-[var(--dl-surface)] border border-[var(--dl-border)] p-5 shadow-2xs space-y-3">
-            <div className="flex items-center gap-2 text-[14px] font-semibold text-[var(--dl-text)]">
-              <Link2 size={16} className="text-[var(--dl-accent)]" />
-              <span>通过邀请链接加入</span>
-            </div>
-            <input
-              type="text"
-              value={joinInput}
-              onChange={(e) => setJoinInput(e.target.value)}
-              placeholder="粘贴 https://.../direct/xxx#k=..."
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--dl-card)] border border-[var(--dl-border)] text-[13px] text-[var(--dl-text)] outline-none focus:border-amber-500"
-            />
-            <button
-              type="button"
-              onClick={() => void handleJoin()}
-              className="w-full py-2.5 rounded-xl bg-[var(--dl-card)] text-[var(--dl-text)] font-semibold text-[14px] active:opacity-80"
-            >
-              立即加入加密房间
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const peerConnected = p2pRoom.status === "peer_connected";
+  const room = useWorkspaceStore((s) => s.p2pRoom);
+  const epoch = useWorkspaceStore((s) => s.p2pEpoch);
+  const back = onClose || (guestMode ? onExitGuest : undefined);
 
   return (
-    <div className="h-full flex flex-col bg-[var(--dl-bg)] pb-[var(--ime-height)]">
-      {/* Room Header */}
-      <header
-        className={`${
-          guestMode ? "" : "pt-[var(--safe-top)]"
-        } bg-[var(--dl-surface)] border-b border-[var(--dl-border)] shrink-0`}
-      >
-        <div className="h-14 px-3 flex items-center justify-between gap-2">
-          <div className="min-w-0 flex items-center gap-2">
-            {(onClose || (guestMode && onExitGuest)) && (
-              <button
-                type="button"
-                onClick={onClose || onExitGuest}
-                aria-label="返回"
-                className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--dl-text)] active:bg-[var(--dl-card)] shrink-0"
-              >
-                <ArrowLeft size={19} />
-              </button>
-            )}
-            <div className="w-9 h-9 rounded-2xl bg-amber-500/15 text-amber-500 flex items-center justify-center shrink-0">
-              <Lock size={18} />
-            </div>
-            <div className="min-w-0">
-              <div className="text-[14px] font-bold text-[var(--dl-text)] truncate">
-                直连 #{p2pRoom.roomId.slice(0, 8)}
-              </div>
-              <div className="text-[11px] text-[var(--dl-text-muted)] flex items-center gap-1.5">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    peerConnected ? "bg-emerald-500" : "bg-amber-500 animate-pulse"
-                  }`}
-                />
-                <span>
-                  {peerConnected ? "对端已连接 · E2EE" : "等待对方加入"} · 指纹{" "}
-                  {p2pRoom.keyFingerprint}
-                </span>
-              </div>
-            </div>
-          </div>
+    <div className={"flex h-full min-w-0 flex-col bg-bg text-text " +
+      (guestMode ? "pb-[var(--ime-height)]" : "pt-safe pb-ime-safe")}>
+      {room
+        ? <DirectRoom key={epoch} room={room} epoch={epoch} back={back} />
+        : <DirectLobby back={back} />}
+    </div>
+  );
+}
 
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                nativeBridge.copyText(p2pRoom.shareUrl);
-                showToast("加密邀请链接已复制", "success");
-              }}
-              aria-label="复制直连链接"
-              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--dl-text-muted)] active:bg-[var(--dl-card)]"
-            >
-              <Copy size={16} />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                nativeBridge.shareText("DualLane 端到端加密直连邀请", p2pRoom.shareUrl)
-              }
-              aria-label="系统分享直连链接"
-              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--dl-text-muted)] active:bg-[var(--dl-card)]"
-            >
-              <Share2 size={16} />
-            </button>
-            <button
-              type="button"
-              onClick={leaveP2PRoom}
-              aria-label="销毁并离开直连房间"
-              className="px-2.5 py-1.5 rounded-xl bg-rose-500/12 text-rose-500 text-[12px] font-semibold flex items-center gap-1"
-            >
-              <LogOut size={13} />
-              <span>销毁</span>
-            </button>
-          </div>
-        </div>
+function DirectLobby({ back }: { back?: () => void }) {
+  const [joinInput, setJoinInput] = useState("");
+  const [busy, setBusy] = useState<"create" | "join" | null>(null);
+  const showToast = useNavStore((s) => s.showToast);
+  const enter = async (action: "create" | "join") => {
+    if (busy) return;
+    const invite = action === "join" ? parseP2PInviteInput(joinInput) : null;
+    if (action === "join" && !invite) {
+      showToast("请粘贴带有密钥的完整直连邀请链接", "warning");
+      return;
+    }
+    setBusy(action);
+    const state = useWorkspaceStore.getState();
+    const operation = invite ? state.joinP2PRoom(invite.roomId, invite.keyStr) : state.createP2PRoom();
+    const epoch = useWorkspaceStore.getState().p2pEpoch;
+    try {
+      await operation;
+    } catch {
+      if (useWorkspaceStore.getState().p2pEpoch !== epoch) return;
+      showToast(invite ? "无法加入，请检查邀请链接是否完整" : "创建失败，请检查网络后重试", "danger");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <>
+      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-surface px-3">
+        {back && <button type="button" className="dl-search-tool" onClick={back} aria-label="返回"><ArrowLeft size={21} /></button>}
+        <h1 className="text-[17px] font-semibold">一对一直连</h1>
       </header>
+      <div className="mx-auto w-full max-w-md flex-1 overflow-y-auto px-5 py-6">
+        <div className="flex size-12 items-center justify-center rounded-2xl bg-direct-soft text-direct"><Lock size={23} /></div>
+        <h2 className="mt-4 text-xl font-semibold">端到端加密对话</h2>
+        <p className="mt-2 text-sm leading-relaxed text-muted">
+          直连消息和文件只在双方设备的内存中保留。离开后，此设备的记录将清空，已另存的文件不受影响。
+        </p>
+        <p className="mt-2 text-[13px] text-muted">支持文字、内置表情和单个不超过 8 MiB 的图片或文件。</p>
+        <button type="button" disabled={!!busy} onClick={() => void enter("create")}
+          className="mt-5 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-direct text-[15px] font-semibold text-on-direct disabled:opacity-50">
+          <Plus size={19} />{busy === "create" ? "正在创建…" : "新建一对一直连房间"}
+        </button>
+        <form className="mt-7 space-y-3 border-t border-line pt-6" onSubmit={(e) => { e.preventDefault(); void enter("join"); }}>
+          <label htmlFor="direct-invite" className="flex items-center gap-2 text-sm font-medium">
+            <Link2 className="text-direct" size={17} />通过邀请链接加入
+          </label>
+          <input id="direct-invite" type="text" value={joinInput} autoComplete="off" autoCorrect="off" spellCheck={false}
+            onChange={(e) => setJoinInput(e.target.value)} placeholder="粘贴完整直连邀请链接"
+            className="min-h-12 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-direct" />
+          <button type="submit" disabled={!!busy || !joinInput.trim()}
+            className="min-h-11 w-full rounded-xl border border-line bg-surface text-sm font-semibold text-direct disabled:opacity-50">
+            {busy === "join" ? "正在加入…" : "加入直连房间"}
+          </button>
+        </form>
+      </div>
+    </>
+  );
+}
 
-      {p2pRoom.keyMismatchWarning && (
-        <div className="px-4 py-2 bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[12px] flex items-center gap-2">
-          <ShieldAlert size={15} />
-          <span>检测到密钥不匹配，无法解密对端消息，请重新分享完整链接。</span>
+function Invitation({ url }: { url: string }) {
+  const copy = async () => {
+    try {
+      if (nativeBridge.isNativeAndroid()) nativeBridge.copyText(url);
+      else await navigator.clipboard.writeText(url);
+      useNavStore.getState().showToast("邀请链接已复制，请只发给信任的人", "success");
+    } catch {
+      useNavStore.getState().showToast("无法复制，请检查剪贴板权限", "warning");
+    }
+  };
+  return (
+    <>
+      <p className="text-[13px] leading-relaxed text-muted">邀请链接包含房间密钥，请只发给信任的人。</p>
+      <div className="flex gap-2">
+        <button type="button" className="flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-soft text-sm font-medium"
+          onClick={() => void copy()}><Copy size={16} />复制链接</button>
+        {(nativeBridge.isNativeAndroid() || !!navigator.share) &&
+          <button type="button" className="flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-direct text-sm font-semibold text-on-direct"
+            onClick={() => nativeBridge.shareText("DualLane 加密直连邀请", url)}><Share2 size={16} />系统分享</button>}
+      </div>
+    </>
+  );
+}
+
+function DirectRoom({ room, epoch, back }: { room: P2PRoomSession; epoch: number; back?: () => void }) {
+  const messages = useWorkspaceStore((s) => s.p2pMessages);
+  const leave = useWorkspaceStore((s) => s.leaveP2PRoom);
+  const panel = useNavStore((s) => s.directPanel);
+  const setPanel = useNavStore((s) => s.setDirectPanel);
+  const list = useRef<HTMLDivElement>(null);
+  const [atBottom, setAtBottom] = useState(true);
+  const [target, setTarget] = useState<string | null>(null);
+  const connected = room.status === "peer_connected";
+  const lastId = messages.at(-1)?.id;
+  const readOffset = useWorkspaceStore((s) => s.getP2PReadingOffset);
+  const saveOffset = useWorkspaceStore((s) => s.setP2PReadingOffset);
+
+  const measurePosition = useCallback((el: HTMLDivElement) => {
+    if (!el.clientHeight) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 52;
+    saveOffset(epoch, near ? null : Math.max(0, el.scrollTop));
+    setAtBottom(near);
+  }, [epoch, saveOffset]);
+
+  const toBottom = useCallback(() => {
+    if (list.current) list.current.scrollTop = list.current.scrollHeight;
+    saveOffset(epoch, null);
+    setAtBottom(true);
+  }, [epoch, saveOffset]);
+
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const top = readOffset(epoch);
+    if (top === null) {
+      toBottom();
+    } else {
+      el.scrollTop = top;
+      setAtBottom(false);
+    }
+  }, [epoch, lastId, readOffset, toBottom]);
+
+  const followsLatest = useCallback(() => readOffset(epoch) === null, [epoch, readOffset]);
+  const { isLayoutScroll, rememberPosition } = useMessageViewport(list, followsLatest);
+
+  const searching = panel === "search";
+  useEffect(() => {
+    if (target === null || searching) return;
+    const row = Array.from(list.current?.children || [])
+      .find((el): el is HTMLElement => el instanceof HTMLElement && el.dataset.messageId === target);
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "center", behavior: "instant" });
+    if (list.current) {
+      rememberPosition(list.current.scrollTop);
+      measurePosition(list.current);
+    }
+    const timer = window.setTimeout(() => setTarget(null), 2200);
+    return () => window.clearTimeout(timer);
+  }, [target, searching, measurePosition, rememberPosition]);
+
+  return (
+    <>
+      <header className="flex h-14 shrink-0 items-center gap-1 border-b border-line bg-surface px-2">
+        {back && <button type="button" aria-label="收起直连房间" className="dl-search-tool" onClick={back}><ArrowLeft size={21} /></button>}
+        <Lock size={18} className="mx-1 shrink-0 text-direct" />
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate text-[15px] font-semibold">直连 #{room.roomId.slice(0, 8)}</h1>
+          <p role="status" className="flex items-center gap-1.5 text-xs text-muted">
+            <span className={"size-1.5 shrink-0 rounded-full " + (connected ? "bg-success" : "bg-direct")} />
+            <span className="truncate">{statusText[room.status]}</span>
+          </p>
         </div>
+        <button type="button" className="dl-search-tool" aria-label="查找直连消息" onClick={() => setPanel("search")}><Search size={20} /></button>
+        <button type="button" className="dl-search-tool" aria-label="直连详情" onClick={() => setPanel("details")}><Ellipsis size={22} /></button>
+      </header>
+      {room.keyMismatchWarning && (
+        <p role="alert" className="flex shrink-0 items-center gap-2 bg-danger-soft px-4 py-2 text-[13px] text-danger">
+          <ShieldAlert className="shrink-0" size={16} />无法解密对方消息，请核对指纹和完整邀请链接。
+        </p>
       )}
-
-      {p2pRoom.errorMessage && (
-        <div className="px-4 py-2 bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[12px]">
-          {p2pRoom.errorMessage}
-        </div>
-      )}
-
-      {/* Encrypted Message Stream */}
-      <div
-        ref={listRef}
-        className="flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-3 py-3 space-y-2"
-      >
-        {!peerConnected && p2pMessages.length === 0 && (
-          <div className="my-6 mx-auto max-w-[300px] rounded-2xl bg-[var(--dl-surface)] border border-[var(--dl-border)] p-4 text-center space-y-2.5">
-            <div className="text-[13px] font-semibold text-[var(--dl-text)]">
-              邀请一位伙伴加入加密直连
+      {room.errorMessage && <p role="status" className="shrink-0 bg-warning-soft px-4 py-2 text-[13px] text-warning">{room.errorMessage}</p>}
+      <div className="relative min-h-0 flex-1">
+        <div ref={list} className="h-full space-y-3 overflow-y-auto overscroll-contain px-3 py-3 [overflow-anchor:none]"
+          onClick={() => { if (panel === "stickers") setPanel(null); }}
+          onLoadCapture={(e) => {
+            if (readOffset(epoch) === null) e.currentTarget.scrollTop = e.currentTarget.scrollHeight;
+          }}
+          onScroll={(e) => { if (!isLayoutScroll(e.currentTarget)) measurePosition(e.currentTarget); }}>
+          {!messages.length && !connected && !room.errorMessage && (
+            <div className="mx-auto my-5 max-w-sm space-y-3 rounded-2xl border border-line bg-surface p-4 text-center">
+              <h2 className="text-[15px] font-semibold">邀请对方加入直连</h2>
+              <Invitation url={room.shareUrl} />
             </div>
-            <p className="text-[12px] text-[var(--dl-text-muted)] break-all line-clamp-2">
-              {p2pRoom.shareUrl}
+          )}
+          {!messages.length && connected && (
+            <p className="mx-auto max-w-xs py-6 text-center text-[13px] leading-relaxed text-muted">
+              对话已端到端加密。可以在直连详情中核对密钥指纹。
             </p>
-            <div className="flex gap-2 justify-center pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  nativeBridge.copyText(p2pRoom.shareUrl);
-                  showToast("邀请链接已复制", "success");
-                }}
-                className="px-3.5 py-1.5 rounded-xl bg-[var(--dl-card)] text-[12px] font-medium"
-              >
-                复制链接
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  nativeBridge.shareText("DualLane 加密直连", p2pRoom.shareUrl)
-                }
-                className="px-3.5 py-1.5 rounded-xl bg-amber-500 text-white text-[12px] font-semibold"
-              >
-                系统分享
-              </button>
-            </div>
+          )}
+          {messages.map((message) => <DirectMessage key={message.id} message={message} highlighted={target === message.id} roomEpoch={epoch} />)}
+        </div>
+        {!atBottom && <button type="button" aria-label="回到最新消息" onPointerDown={(e) => e.preventDefault()} onClick={toBottom}
+          className="absolute right-3 bottom-3 flex size-11 items-center justify-center rounded-full border border-line bg-surface text-direct shadow-sm">
+          <ArrowDown size={19} /></button>}
+      </div>
+      <DirectComposer connected={connected} epoch={epoch} />
+      {panel === "search" && <DirectSearch messages={messages} onSelect={(id) => { setPanel(null); setTarget(id); }} />}
+      <BottomSheet open={panel === "details" || panel === "leave"} title={panel === "leave" ? "离开直连房间？" : "直连详情"}
+        onClose={() => setPanel(panel === "leave" ? "details" : null)}>
+        {panel === "leave" ? (
+          <PrivateRoomExitActions confirmLabel="离开并清空" onCancel={() => setPanel("details")} onConfirm={leave} />
+        ) : (
+          <div className="space-y-3 p-4">
+            <p className="flex items-center gap-2 text-sm font-medium"><Fingerprint size={18} className="text-direct" />密钥指纹
+              <code className="ml-auto select-text break-all text-direct">{room.keyFingerprint}</code>
+            </p>
+            <p className="text-[13px] leading-relaxed text-muted">请通过其他可信渠道和对方核对指纹。收起房间会保持连接，离开才会清空本机记录。</p>
+            {!room.errorMessage && <Invitation url={room.shareUrl} />}
+            <button type="button" className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-danger-soft text-sm font-medium text-danger"
+              onClick={() => setPanel("leave")}><LogOut size={17} />离开直连房间</button>
           </div>
         )}
+      </BottomSheet>
+    </>
+  );
+}
 
-        {p2pMessages.map((m) => {
-          const singleSticker = !m.attachment ? isSingleBuiltInSticker(m.text) : null;
-          const isSingleImage =
-            m.attachment && safeInlineImageMime(m.attachment.mimeType) && !m.text;
+function DirectComposer({ connected, epoch }: { connected: boolean; epoch: number }) {
+  const draft = useWorkspaceStore((s) => s.p2pDraft);
+  const setDraft = useWorkspaceStore((s) => s.setP2PDraft);
+  const send = useWorkspaceStore((s) => s.sendP2PMessage);
+  const pick = useWorkspaceStore((s) => s.pickP2PFile);
+  const open = useNavStore((s) => s.directPanel === "stickers");
+  const setPanel = useNavStore((s) => s.setDirectPanel);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const [attaching, setAttaching] = useState(false);
+  const [composing, setComposing] = useState(false);
+  const selection = useComposerSelection(composer, draft, epoch);
+  const canSend = connected && !!draft.trim() && !composing;
 
-          return (
-            <div
-              key={m.id}
-              className={`flex ${m.isOwn ? "justify-end" : "justify-start"}`}
-            >
-              {singleSticker ? (
-                <div className="relative">
-                  <img
-                    src={resolveAssetUrl(singleSticker.src)}
-                    alt={singleSticker.label}
-                    className="w-28 h-28 object-contain"
-                  />
-                </div>
-              ) : isSingleImage && m.attachment ? (
-                <div className="relative">
-                  <img
-                    src={m.attachment.blobUrl}
-                    alt={m.attachment.fileName}
-                    onClick={() =>
-                      setLightboxMedia({
-                        src: m.attachment!.blobUrl,
-                        title: m.attachment!.fileName,
-                      })
-                    }
-                    className="max-w-[230px] max-h-[280px] rounded-2xl object-cover shadow-xs"
-                  />
-                  <div className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded-full bg-black/50 text-white text-[10px] flex items-center gap-1">
-                    <span>{formatMessageClock(m.createdAt)}</span>
-                    {m.isOwn &&
-                      (m.deliveryStatus === "delivered" ? (
-                        <CheckCheck size={13} className="text-amber-300" />
-                      ) : (
-                        <Check size={12} />
-                      ))}
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-end gap-1.5 min-w-0 max-w-[78%]">
-                  {m.isOwn && (
-                    <span className="shrink-0 mb-1 text-[var(--dl-text-muted)]">
-                      {m.deliveryStatus === "delivered" ? (
-                        <CheckCheck size={13} className="text-amber-500" />
-                      ) : (
-                        <Check size={12} />
-                      )}
-                    </span>
-                  )}
-                  <div
-                    className={`max-w-full min-w-0 overflow-hidden px-3.5 py-2 rounded-[18px] [overflow-wrap:anywhere] break-words ${
-                      m.isOwn
-                        ? "bg-amber-500 text-white rounded-br-[6px]"
-                        : "bg-[var(--dl-surface)] text-[var(--dl-text)] border border-[var(--dl-border)] rounded-bl-[6px]"
-                    }`}
-                  >
-                    {m.attachment && (
-                      <div className="mb-1.5 flex items-center gap-2 p-2 rounded-xl bg-black/10 min-w-0 overflow-hidden">
-                        <FileText size={18} className="shrink-0" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[12px] font-medium truncate">
-                            {m.attachment.fileName}
-                          </div>
-                          <div className="text-[10px] opacity-75">
-                            {formatBytes(m.attachment.byteSize)}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                    {m.text && (
-                      <div className="text-[15px] max-w-full min-w-0">
-                        <ChatMarkdown
-                          text={m.text}
-                          tone={m.isOwn ? "own" : "peer"}
-                          lane="direct"
-                        />
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
+  useLayoutEffect(() => {
+    const el = composer.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, 112) + "px";
+  }, [draft]);
 
-      {/* Composer */}
-      <div className="bg-[var(--dl-surface)] border-t border-[var(--dl-border)] px-2.5 py-2 flex items-end gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={() => void handleAttach("image")}
-          aria-label="发送加密图片"
-          className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--dl-text-muted)] active:bg-[var(--dl-card)] shrink-0"
-        >
-          <ImageIcon size={20} />
-        </button>
-        <button
-          type="button"
-          onClick={() => setStickerOpen((v) => !v)}
-          aria-label="打开表情面板"
-          className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--dl-text-muted)] active:bg-[var(--dl-card)] shrink-0"
-        >
-          <Smile size={20} />
-        </button>
-        <div className="relative flex-1 min-w-0 flex items-center">
-          {!p2pDraft && !isComposingIme && (
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 left-3 right-3 flex items-center truncate text-[15px] text-[var(--dl-text-muted)] select-none"
-            >
-              发送端到端加密消息…
-            </span>
-          )}
-          <textarea
-            ref={composerRef}
-            rows={1}
-            enterKeyHint="send"
-            value={p2pDraft}
-            onFocus={() => setStickerOpen(false)}
-            onCompositionStart={() => setIsComposingIme(true)}
-            onCompositionEnd={() => setIsComposingIme(false)}
-            onChange={(e) => setP2PDraft(e.target.value)}
+  const attach = async (mode: "file" | "image") => {
+    if (!connected || attaching) return;
+    setPanel(null);
+    setAttaching(true);
+    try {
+      await pick(mode);
+    } catch {
+      if (epoch === useWorkspaceStore.getState().p2pEpoch) {
+        useNavStore.getState().showToast("文件发送失败，请重新选择", "danger");
+      }
+    } finally {
+      setAttaching(false);
+    }
+  };
+  const submit = () => {
+    if (!canSend) return;
+    composer.current?.focus({ preventScroll: true });
+    void send(draft);
+  };
+  return (
+    <>
+      <div className="shrink-0 border-t border-line bg-surface px-1.5 py-2">
+        {!connected && <p className="px-3 pb-1.5 text-center text-xs text-muted">可以先写草稿，双方连接后再发送</p>}
+        <div className="flex items-end gap-0.5">
+          <button type="button" className="dl-search-tool text-muted disabled:opacity-40" aria-label="发送加密图片"
+            disabled={!connected || attaching} onClick={() => void attach("image")}><ImageIcon size={21} /></button>
+          <button type="button" className="dl-search-tool text-muted disabled:opacity-40" aria-label="发送加密文件"
+            disabled={!connected || attaching} onClick={() => void attach("file")}><Paperclip size={20} /></button>
+          <textarea ref={composer} rows={1} enterKeyHint="send" value={draft} aria-label="直连消息"
+            autoComplete="off" autoCorrect="off" spellCheck={false}
+            onFocus={() => { selection.reset(); setPanel(null); }}
+            onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
+            onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !e.nativeEvent.isComposing &&
-                e.keyCode !== 229
-              ) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229 && !composing) {
                 e.preventDefault();
-                if (p2pDraft.trim()) {
-                  composerRef.current?.focus({ preventScroll: true });
-                  void sendP2PMessage(p2pDraft);
-                }
+                submit();
               }
             }}
-            placeholder="发送端到端加密消息…"
-            className="w-full max-h-28 py-2 px-3 rounded-2xl bg-[var(--dl-card)] text-[15px] text-[var(--dl-text)] placeholder:text-transparent outline-none resize-none"
-          />
+            placeholder="直连消息"
+            className="max-h-28 min-h-11 min-w-0 flex-1 resize-none rounded-2xl bg-soft px-3 py-2.5 text-[15px] leading-6 outline-none placeholder:text-muted focus:ring-1 focus:ring-direct" />
+          <button type="button" className="dl-search-tool text-muted" aria-label="打开表情面板" aria-expanded={open}
+            disabled={composing}
+            onPointerDown={selection.remember}
+            onClick={() => {
+              if (!open) composer.current?.blur();
+              setPanel(open ? null : "stickers");
+            }}><Smile size={21} /></button>
+          <button type="button" disabled={!canSend} onPointerDown={(e) => e.preventDefault()} onClick={submit}
+            aria-label="发送直连消息"
+            className="flex size-11 shrink-0 items-center justify-center rounded-full bg-direct text-on-direct disabled:opacity-40">
+            <Send size={18} />
+          </button>
         </div>
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-disabled={!p2pDraft.trim()}
-          onPointerDown={(e) => e.preventDefault()}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => {
-            if (!p2pDraft.trim()) return;
-            composerRef.current?.focus({ preventScroll: true });
-            void sendP2PMessage(p2pDraft);
-          }}
-          aria-label="发送直连消息"
-          className={`w-9 h-9 rounded-full bg-amber-500 text-white flex items-center justify-center shrink-0 transition-transform duration-150 ${
-            !p2pDraft.trim() ? "opacity-40 pointer-events-none" : "active:scale-95"
-          }`}
-        >
-          <Send size={16} />
-        </button>
       </div>
-
-      <StickerDrawer
-        open={stickerOpen}
-        onInsertToken={(tok) => setP2PDraft(p2pDraft + tok)}
-        onSendBuiltInSticker={(tok) => {
-          void sendP2PMessage(tok);
-          setStickerOpen(false);
-        }}
-      />
-    </div>
+      <StickerDrawer open={open && !composing} onInsertToken={(token) => setDraft(selection.insert(token))}
+        onSendBuiltInSticker={(token) => {
+          if (connected) void send(token);
+          else setDraft(selection.insert(token));
+          setPanel(null);
+        }} />
+    </>
   );
 }
